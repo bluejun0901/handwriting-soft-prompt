@@ -1,0 +1,53 @@
+from pathlib import Path
+
+import torch
+from torch import nn
+from transformers.modeling_outputs import BaseModelOutput
+
+
+class WriterPrompt(nn.Module):
+    """Prefix in encoder hidden space, before any encoder-to-decoder projection."""
+
+    def __init__(self, backbone, length=16, model_id="microsoft/trocr-base-handwritten"):
+        super().__init__()
+        if length < 1:
+            raise ValueError("Prompt length must be positive")
+        self.backbone = backbone.requires_grad_(False).eval()
+        self.model_id = model_id
+        self.prompt = nn.Parameter(torch.empty(length, backbone.encoder.config.hidden_size))
+        nn.init.normal_(self.prompt, std=0.02)
+
+    def train(self, mode=True):
+        super().train(mode)
+        self.backbone.eval()  # Frozen dropout must stay deterministic.
+        return self
+
+    def encode(self, pixels, use_prompt=True):
+        with torch.no_grad():
+            hidden = self.backbone.encoder(pixel_values=pixels, return_dict=True).last_hidden_state
+        if use_prompt:
+            prefix = self.prompt.to(hidden.dtype).unsqueeze(0).expand(hidden.size(0), -1, -1)
+            hidden = torch.cat((prefix, hidden), dim=1)
+        return BaseModelOutput(last_hidden_state=hidden)
+
+    def forward(self, pixels, labels):
+        # Do not use no_grad around the decoder: gradients must reach the prefix.
+        return self.backbone(encoder_outputs=self.encode(pixels), labels=labels, use_cache=False)
+
+    @torch.no_grad()
+    def generate(self, pixels, use_prompt=True, **kwargs):
+        return self.backbone.generate(encoder_outputs=self.encode(pixels, use_prompt), **kwargs)
+
+    def save_prompt(self, path, writer_id):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"prompt": self.prompt.detach().cpu(), "writer_id": str(writer_id),
+                    "model_id": self.model_id}, path)
+
+    def load_prompt(self, path, writer_id):
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        if state["writer_id"] != str(writer_id) or state["model_id"] != self.model_id:
+            raise ValueError("Writer or backbone mismatch")
+        if state["prompt"].shape != self.prompt.shape:
+            raise ValueError("Prompt shape mismatch")
+        with torch.no_grad():
+            self.prompt.copy_(state["prompt"])

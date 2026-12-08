@@ -1,0 +1,11 @@
+[project]
+name = "handwriting-soft-prompt"
+version = "0.1.0"
+description = "Writer-specific encoder-output prompt tuning for TrOCR"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["torch>=2.6", "transformers>=4.48,<5", "pillow>=10", "jiwer>=4"]
+[dependency-groups]
+dev = ["pytest>=8"]
+[tool.pytest.ini_options]
+pythonpath = ["."]

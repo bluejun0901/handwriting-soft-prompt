@@ -1,0 +1,99 @@
+# Few-Shot Writer-Specific Soft Prompt Tuning
+
+PyTorch / Hugging Face TrOCR의 **Encoder-Output Prefix Tuning** 기본 구현입니다.
+이미지 인코더 출력 앞에 학습 가능한 [prompt_length, encoder_hidden_size] 텐서를
+붙입니다. 디코더 cross-attention은 이미지 특징과 프롬프트를 함께 참조합니다.
+원본 모델 전체는 freeze 및 eval 상태이며 AdamW는 프롬프트만 갱신합니다.
+인코더만 no_grad로 실행하고 디코더의 그래디언트 경로는 유지합니다.
+
+## 환경
+
+프로젝트 루트에서 실행하세요. 최초 설치와 사전학습 모델 로드에는 인터넷이 필요합니다.
+
+```bash
+uv venv
+source .venv/bin/activate
+uv sync
+uv run python -m pytest -q
+```
+
+CUDA 환경은 설치된 PyTorch와 드라이버 호환성을 확인하세요. CPU 실행도 가능합니다.
+uv.lock으로 의존성을 고정합니다.`
+
+## 데이터
+
+manifest는 손글씨 이미지 한 장당 객체 하나를 담는 JSONL 또는 JSON 배열입니다.
+상대 이미지 경로는 manifest 폴더 기준으로 읽으며, 해당 위치에 파일이 없으면 실행 폴더에서 찾습니다.
+
+```json
+{"image":"images/a01.png","text":"A handwritten line","writer_id":"alice"}
+{"image":"images/a02.png","text":"Another handwritten line","writer_id":"alice"}
+```
+
+실행 시 선택한 필자의 행에서 `--seed`를 기준으로 `--support-size`개를 뽑고, 남은 행 전체를 query로 평가합니다.
+필자의 행이 support 크기와 `--min-query-size`의 합보다 적으면 실행을 중단합니다.
+기본값은 support 5개와 최소 query 1개이며, `--shots`도 support 크기 옵션으로 쓸 수 있습니다.
+기존 manifest에 `split` 필드가 있으면 무시합니다. 같은 이미지 경로의 중복은 거부합니다.
+
+## 학습 및 비교
+
+```bash
+source .venv/bin/activate
+uv run python main.py --manifest data/lines.jsonl --writer-id 000 \
+  --support-size 5 --min-query-size 2 --prompt-length 16 --epochs 20 --lr 0.001 \
+  --batch-size 2 --seed 42 --output runs/000
+```
+
+기본 모델(프롬프트 없음), 초기 무작위 프롬프트, 최적화된 프롬프트를 같은 query 이미지와 생성 설정으로 평가합니다.
+results.json에 설정, `support`와 `test`(query) 목록, epoch별 loss, 정답·예측,
+corpus CER/WER를 기록합니다. 점수는 비율이며 낮을수록 좋습니다.
+대소문자/구두점을 유지하고 jiwer 기본 공백 처리를 사용합니다.
+초기/최종 프롬프트는 initial_prompt.pt / prompt.pt에 독립 저장되며
+원본 모델 가중치는 포함하지 않습니다. 필자마다 별도 output 경로를 사용하세요.
+
+```bash
+uv run python main.py --manifest data/lines.jsonl --writer-id 000 \
+  --support-size 5 --min-query-size 2 --seed 42 --prompt-length 16 \
+  --load-prompt runs/000/prompt.pt --output runs/000-reloaded
+```
+
+불러올 때 writer ID, 모델 ID, 프롬프트 크기를 검증합니다.
+재평가에서도 분할과 초기 프롬프트 비교를 다시 계산합니다.
+같은 분할을 재현하려면 같은 manifest, 필자, support 크기, seed를 사용하세요.
+--max-length는 정답 토큰 길이 상한이자 생성 최대 새 토큰 수입니다.
+정답이 길면 잘라내지 않고 오류를 냅니다. --beams, --device, --model-id도
+변경할 수 있습니다. 생성 길이 제한에 의한 잘림은 예측 결과에서 확인하세요.
+
+### IAM 전체 저자 실험
+
+```bash
+source .venv/bin/activate
+uv run python -m htr.all_writers --manifest data/lines.jsonl \
+  --output runs/all-writers
+```
+
+전체 저자 실험은 manifest에 기록된 실제 `writer_id`로 행을 모은 뒤 분할합니다.
+`000`처럼 앞에 0이 있는 ID는 manifest에 문자열로 기록합니다.
+위 단일 실행 예시와 같은 설정을 사용합니다. 행이 부족한 저자는 query를 가능한 한
+2개 이상 확보한 뒤 support를 줄입니다. 행이 2개인 저자는 1개씩 나눕니다.
+
+저자별 결과와 프롬프트는 `runs/all-writers/<writer_id>/`에 저장됩니다.
+`summary.json`에는 전체, 기본 분할, 조정 분할의 corpus CER/WER와 저자별
+CER/WER의 평균이 기록됩니다. `writer_metrics.csv`에는 저자별 점수가 들어 있습니다.
+설정과 저자별 분할이 같으면 기존 완료 결과를 재사용합니다. 여러 GPU에서 실행할
+때는 각 프로세스에 같은 `--shards N`과 서로 다른 `--shard INDEX`(0부터 시작)를
+지정하고, 모두 끝나면 같은 실험 설정으로 `--summary-only`를 실행하세요.
+
+## 구조 및 검증 범위
+
+- htr/model.py: prefix 결합, freeze, 생성, 필자별 저장/복원
+- htr/data.py: manifest 로드, 실행 시 support/query 분할, 이미지 로드, padding label의 -100 마스킹
+- htr/experiment.py: 최적화, CER/WER, CLI 실험 기록
+- tests/test_core.py: 작은 무작위 ViT + TrOCR로 실제 forward/backward/generate,
+  프롬프트 변경, 원본 가중치 불변, 저장 복원, 분리 검증
+
+테스트는 모델 다운로드 없이 실행됩니다. 실제 사전학습 모델과 사용자 데이터의
+인식 성능 검증은 별도 실험이 필요합니다. Few-shot 튜닝이 항상 성능을 개선한다고
+가정하지 않습니다. 기본 체크포인트는 영어 손글씨를 대상으로 합니다.
+
+API 참고: [VisionEncoderDecoderModel 공식 문서](https://huggingface.co/docs/transformers/en/model_doc/vision-encoder-decoder).
