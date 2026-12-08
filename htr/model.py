@@ -2,7 +2,8 @@ from pathlib import Path
 
 import torch
 from torch import nn
-from transformers.modeling_outputs import BaseModelOutput
+from torch.nn import functional as F
+from transformers.modeling_outputs import BaseModelOutput, Seq2SeqLMOutput
 
 
 class WriterPrompt(nn.Module):
@@ -31,8 +32,18 @@ class WriterPrompt(nn.Module):
         return BaseModelOutput(last_hidden_state=hidden)
 
     def forward(self, pixels, labels):
-        # Do not use no_grad around the decoder: gradients must reach the prefix.
-        return self.backbone(encoder_outputs=self.encode(pixels), labels=labels, use_cache=False)
+        decoder_inputs = self.backbone.prepare_decoder_input_ids_from_labels(labels)
+        outputs = self.backbone(
+            encoder_outputs=self.encode(pixels),
+            decoder_input_ids=decoder_inputs,
+            use_cache=False,
+            return_dict=True,
+        )
+        # The decoder input is already shifted. Score each logit against its label.
+        logits = outputs.logits.float()
+        loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), labels.reshape(-1),
+                               ignore_index=-100)
+        return Seq2SeqLMOutput(loss=loss, **outputs)
 
     @torch.no_grad()
     def generate(self, pixels, use_prompt=True, **kwargs):

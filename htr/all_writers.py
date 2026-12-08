@@ -110,8 +110,10 @@ def summarize(args, jobs):
             defaults.append(result)
         else:
             exceptions.append(result)
+    loss_objectives = {result.get("loss_objective") for result in results}
     summary = {
         "settings": experiment_settings(args),
+        "loss_objective": next(iter(loss_objectives)) if len(loss_objectives) == 1 else None,
         "all_writers": aggregate(results),
         "default_split": aggregate(defaults) if defaults else None,
         "adjusted_split": aggregate(exceptions) if exceptions else None,

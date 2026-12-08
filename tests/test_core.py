@@ -30,7 +30,16 @@ def test_gradient_freeze_generation_and_roundtrip(tmp_path):
     before = {k: v.clone() for k, v in model.backbone.state_dict().items()}
     initial = model.prompt.detach().clone()
     optimizer = torch.optim.AdamW([model.prompt], lr=0.01)
-    loss = model(pixels, labels).loss
+    outputs = model(pixels, labels)
+    loss = outputs.loss
+    with torch.no_grad():
+        decoder_inputs = torch.tensor([[2, 3, 4], [2, 5, 2]])
+        logits = model.backbone(encoder_outputs=model.encode(pixels),
+                                decoder_input_ids=decoder_inputs, use_cache=False).logits
+        torch.testing.assert_close(outputs.logits, logits)
+        valid = labels != -100
+        expected_loss = -logits[valid].log_softmax(dim=-1).gather(1, labels[valid, None]).mean()
+        torch.testing.assert_close(loss, expected_loss)
     assert torch.isfinite(loss)
     loss.backward()
     assert model.prompt.grad.abs().sum() > 0

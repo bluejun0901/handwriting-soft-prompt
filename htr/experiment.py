@@ -10,6 +10,8 @@ from transformers import TrOCRProcessor, VisionEncoderDecoderModel, set_seed
 from .data import Collator, Lines, read_split
 from .model import WriterPrompt
 
+LOSS_OBJECTIVE = "token_aligned_cross_entropy"
+
 
 def train(model, loader, device, epochs, lr):
     model.train()
@@ -94,6 +96,7 @@ def run_writer(args, support, query, processor, backbone):
     if args.load_prompt:
         model.load_prompt(args.load_prompt, args.writer_id)
     else:
+        results["loss_objective"] = LOSS_OBJECTIVE
         results["losses"] = train(model, train_loader, args.device, args.epochs, args.lr)
     model.save_prompt(output / "prompt.pt", args.writer_id)
     results["optimized_prompt"] = score(True)

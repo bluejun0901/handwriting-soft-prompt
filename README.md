@@ -51,6 +51,10 @@ corpus CER/WER를 기록합니다. 점수는 비율이며 낮을수록 좋습니
 초기/최종 프롬프트는 initial_prompt.pt / prompt.pt에 독립 저장되며
 원본 모델 가중치는 포함하지 않습니다. 필자마다 별도 output 경로를 사용하세요.
 
+학습 loss는 각 출력 위치와 같은 위치의 정답 토큰을 비교하고 패딩을 제외합니다.
+새 학습 결과는 `results.json`의 `loss_objective`에 학습 방식을 기록합니다.
+전체 저자 집계는 학습 방식이 모두 같을 때 해당 값을 표시합니다.
+
 ```bash
 uv run python main.py --manifest data/lines.jsonl --writer-id 000 \
   --support-size 5 --min-query-size 2 --seed 42 --prompt-length 16 \
@@ -83,6 +87,32 @@ CER/WER의 평균이 기록됩니다. `writer_metrics.csv`에는 저자별 점�
 설정과 저자별 분할이 같으면 기존 완료 결과를 재사용합니다. 여러 GPU에서 실행할
 때는 각 프로세스에 같은 `--shards N`과 서로 다른 `--shard INDEX`(0부터 시작)를
 지정하고, 모두 끝나면 같은 실험 설정으로 `--summary-only`를 실행하세요.
+
+### 하이퍼파라미터 스윕
+
+프로젝트 루트에서 실행합니다.
+
+```bash
+source .venv/bin/activate
+uv run python scritps/sweep.py
+```
+
+현재 기본값은 support size 5, 배치 크기 2, 학습률 0.0003·0.001·0.003,
+프롬프트 길이 8·16, epoch 5·20·40이며, 총 18개 조합을 실행합니다.
+프롬프트 길이를 16으로 고정하고 학습률과 epoch만 바꾸는 6개 조합은 아래처럼 실행합니다.
+
+```bash
+uv run python scritps/sweep.py --prompt-length 16 --epochs 5 20
+```
+
+여러 GPU를 사용하려면 명령에 `--gpus 0 1`처럼 사용할 GPU ID를 추가합니다.
+각 조합의 저자를 GPU에 나누어 실행한 뒤 결과를 자동으로 집계합니다.
+`--manifest`와 `--output`으로 입력과 저장 경로를 지정할 수 있으며, 기본값은
+각각 `data/lines.jsonl`과 `runs/sweep`입니다.
+
+조합별 `summary.json`, `writer_metrics.csv`, 저자별 예측과 프롬프트는
+`runs/sweep/`의 각 조합 폴더에 저장됩니다. 비교용 `runs/sweep/sweep_metrics.csv`에는
+완료된 조합의 설정과 세 조건의 CER·WER가 기록됩니다.
 
 ## 구조 및 검증 범위
 

@@ -1,0 +1,133 @@
+"""Sweep five IAM experiment settings using htr.all_writers."""
+
+import argparse
+import csv
+import itertools
+import json
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_GRID = {
+    "support_size": (5,),
+    "lr": (0.0003, 0.001, 0.003),
+    "batch_size": (2,),
+    "prompt_length": (8, 16,),
+    "epochs": (5, 20, 40),
+}
+CONDITIONS = ("base", "untrained_prompt", "optimized_prompt")
+METRICS = ("corpus_cer", "corpus_wer", "mean_writer_cer", "mean_writer_wer")
+COUNT_FIELDS = ("writer_count", "support_line_count", "query_line_count")
+CSV_FIELDS = [
+    "run", *DEFAULT_GRID, *COUNT_FIELDS,
+    *(f"{condition}_{metric}" for condition in CONDITIONS for metric in METRICS),
+]
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Changing support size can change the query set.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--manifest", type=Path, default=Path("data/lines.jsonl"),
+                        help="Input manifest")
+    parser.add_argument("--output", type=Path, default=Path("runs/sweep"),
+                        help="Directory for per-combination results and sweep_metrics.csv")
+    for name, defaults in DEFAULT_GRID.items():
+        parser.add_argument("--" + name.replace("_", "-"), nargs="+",
+                            type=type(defaults[0]), default=defaults,
+                            help=f"Values to try for {name.replace('_', ' ')}")
+    parser.add_argument("--gpus", type=int, nargs="+",
+                        help="GPU IDs to use, with one writer shard per GPU")
+    args = parser.parse_args()
+    for name in DEFAULT_GRID:
+        if any(value <= 0 or (isinstance(value, float) and not math.isfinite(value))
+               for value in getattr(args, name)):
+            parser.error(f"--{name.replace('_', '-')} requires positive finite values")
+    if args.gpus and (min(args.gpus) < 0 or len(set(args.gpus)) != len(args.gpus)):
+        parser.error("--gpus requires distinct non-negative GPU IDs")
+    return args
+
+
+def run_experiment(command, gpus):
+    if not gpus:
+        subprocess.run(command, cwd=PROJECT_ROOT, check=True)
+        return
+
+    command = [*command, "--device", "cuda"]
+    workers = []
+    try:
+        for shard, gpu in enumerate(gpus):
+            shard_command = [*command, "--shards", str(len(gpus)), "--shard", str(shard)]
+            env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu)}
+            workers.append(subprocess.Popen(shard_command, cwd=PROJECT_ROOT, env=env))
+        for worker in workers:
+            status = worker.wait()
+            if status:
+                raise subprocess.CalledProcessError(status, worker.args)
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.terminate()
+        for worker in workers:
+            worker.wait()
+
+    if len(gpus) > 1:
+        subprocess.run([*command, "--summary-only"], cwd=PROJECT_ROOT, check=True)
+
+
+def save_sweep_row(csv_path, run_dir, settings):
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    result = summary["all_writers"]
+    row = {
+        "run": run_dir.name,
+        **settings,
+        **{field: result[field] for field in COUNT_FIELDS},
+        **{f"{condition}_{metric}": result["metrics"][condition][metric]
+           for condition in CONDITIONS for metric in METRICS},
+    }
+    existing_rows = {}
+    if csv_path.is_file():
+        with csv_path.open(encoding="utf-8", newline="") as handle:
+            existing_rows = {saved["run"]: saved for saved in csv.DictReader(handle)}
+    existing_rows[row["run"]] = row
+
+    temporary = csv_path.with_suffix(".csv.tmp")
+    with temporary.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        writer.writerows(existing_rows.values())
+    temporary.replace(csv_path)
+
+
+def main():
+    args = parse_args()
+    manifest = (PROJECT_ROOT / args.manifest).resolve()
+    if not manifest.is_file():
+        raise SystemExit(f"Manifest does not exist: {manifest}")
+    output = (PROJECT_ROOT / args.output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    value_lists = [list(dict.fromkeys(getattr(args, name))) for name in DEFAULT_GRID]
+    total_combinations = math.prod(map(len, value_lists))
+    for index, values in enumerate(itertools.product(*value_lists), start=1):
+        settings = dict(zip(DEFAULT_GRID, values, strict=True))
+        run_name = "_".join(f"{name}={value}" for name, value in settings.items())
+        run_dir = output / run_name
+        command = [
+            sys.executable, "-m", "htr.all_writers",
+            "--manifest", str(manifest), "--output", str(run_dir),
+        ]
+        for name, value in settings.items():
+            command.extend(("--" + name.replace("_", "-"), str(value)))
+        print(f"[{index}/{total_combinations}] {run_name}", flush=True)
+        run_experiment(command, args.gpus)
+        save_sweep_row(output / "sweep_metrics.csv", run_dir, settings)
+
+
+if __name__ == "__main__":
+    main()
