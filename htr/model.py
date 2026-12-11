@@ -23,18 +23,23 @@ class WriterPrompt(nn.Module):
         self.backbone.eval()  # Frozen dropout must stay deterministic.
         return self
 
-    def encode(self, pixels, use_prompt=True):
-        with torch.no_grad():
-            hidden = self.backbone.encoder(pixel_values=pixels, return_dict=True).last_hidden_state
+    def encode_images(self, pixels):
+        encoder = self.backbone.encoder
+        track_grad = torch.is_grad_enabled() and any(p.requires_grad for p in encoder.parameters())
+        with torch.set_grad_enabled(track_grad):
+            return encoder(pixel_values=pixels, return_dict=True).last_hidden_state
+
+    def encode(self, pixels, use_prompt=True, *, encoder_hidden=None):
+        hidden = self.encode_images(pixels) if encoder_hidden is None else encoder_hidden
         if use_prompt:
             prefix = self.prompt.to(hidden.dtype).unsqueeze(0).expand(hidden.size(0), -1, -1)
             hidden = torch.cat((prefix, hidden), dim=1)
         return BaseModelOutput(last_hidden_state=hidden)
 
-    def forward(self, pixels, labels):
+    def forward(self, pixels, labels, *, encoder_hidden=None):
         decoder_inputs = self.backbone.prepare_decoder_input_ids_from_labels(labels)
         outputs = self.backbone(
-            encoder_outputs=self.encode(pixels),
+            encoder_outputs=self.encode(pixels, encoder_hidden=encoder_hidden),
             decoder_input_ids=decoder_inputs,
             use_cache=False,
             return_dict=True,
@@ -46,8 +51,9 @@ class WriterPrompt(nn.Module):
         return Seq2SeqLMOutput(loss=loss, **outputs)
 
     @torch.no_grad()
-    def generate(self, pixels, use_prompt=True, **kwargs):
-        return self.backbone.generate(encoder_outputs=self.encode(pixels, use_prompt), **kwargs)
+    def generate(self, pixels, use_prompt=True, *, encoder_hidden=None, **kwargs):
+        outputs = self.encode(pixels, use_prompt, encoder_hidden=encoder_hidden)
+        return self.backbone.generate(encoder_outputs=outputs, **kwargs)
 
     def save_prompt(self, path, writer_id):
         Path(path).parent.mkdir(parents=True, exist_ok=True)

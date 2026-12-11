@@ -5,23 +5,33 @@ from pathlib import Path
 import jiwer
 import torch
 from torch.utils.data import DataLoader
-from transformers import TrOCRProcessor, VisionEncoderDecoderModel, set_seed
+from transformers import TrOCRProcessor, ViTModel, VisionEncoderDecoderModel, set_seed
 
-from .data import Collator, Lines, read_split
+from .data import Collator, read_split
+from .encoder_cache import EncoderCache
 from .model import WriterPrompt
 
 
-def train(model, loader, device, epochs, lr):
+def _encoder_inputs(batch, device, cache):
+    if cache is None:
+        return batch.to(device), {}
+    return None, {"encoder_hidden": cache.encode(batch)}
+
+
+def train(model, loader, device, epochs, lr, *, cache=None):
     model.train()
+    if cache is not None:
+        cache.refresh()
     optimizer = torch.optim.AdamW([model.prompt], lr=lr, weight_decay=0)
     losses = []
     for _ in range(epochs):
         total_loss = 0.0
         total_tokens = 0
-        for pixels, labels, _ in loader:
+        for batch, labels, _ in loader:
             valid_tokens = labels.ne(-100).sum().item()
             optimizer.zero_grad(set_to_none=True)
-            loss = model(pixels.to(device), labels.to(device)).loss
+            pixels, encoder_kwargs = _encoder_inputs(batch, device, cache)
+            loss = model(pixels, labels.to(device), **encoder_kwargs).loss
             if not torch.isfinite(loss):
                 raise RuntimeError("Non-finite loss")
             loss.backward()
@@ -35,12 +45,15 @@ def train(model, loader, device, epochs, lr):
 
 
 @torch.no_grad()
-def evaluate(model, loader, processor, device, use_prompt, max_length, beams):
+def evaluate(model, loader, processor, device, use_prompt, max_length, beams, *, cache=None):
     model.eval()
+    if cache is not None:
+        cache.refresh()
     references, predictions = [], []
-    for pixels, _, texts in loader:
-        ids = model.generate(pixels.to(device), use_prompt=use_prompt,
-                             max_new_tokens=max_length, num_beams=beams, do_sample=False)
+    for batch, _, texts in loader:
+        pixels, encoder_kwargs = _encoder_inputs(batch, device, cache)
+        ids = model.generate(pixels, use_prompt=use_prompt, max_new_tokens=max_length,
+                             num_beams=beams, do_sample=False, **encoder_kwargs)
         predictions.extend(processor.batch_decode(ids, skip_special_tokens=True))
         references.extend(texts)
     return {"cer": jiwer.cer(references, predictions), "wer": jiwer.wer(references, predictions),
@@ -68,6 +81,10 @@ def validate_settings(parser, args):
 def load_backbone(args):
     processor = TrOCRProcessor.from_pretrained(args.model_id, use_fast=False)
     backbone = VisionEncoderDecoderModel.from_pretrained(args.model_id)
+    if isinstance(backbone.encoder, ViTModel):
+        # TrOCR consumes the last hidden state. Its checkpoint omits the ViT pooler,
+        # so keeping the freshly initialized pooler would change cache keys on every load.
+        backbone.encoder.pooler = None
     backbone.config.decoder_start_token_id = processor.tokenizer.eos_token_id
     backbone.config.pad_token_id = processor.tokenizer.pad_token_id
     return processor, backbone.to(args.device)
@@ -75,13 +92,14 @@ def load_backbone(args):
 
 def run_writer(args, support, query, processor, backbone):
     model = WriterPrompt(backbone, args.prompt_length, args.model_id).to(args.device)
-    # Load data
+    cache = EncoderCache(model, processor.image_processor, args.device, "runs/encoder-cache")
     collate = Collator(processor, args.max_length)
-    train_loader = DataLoader(Lines(support), batch_size=args.batch_size, shuffle=True, collate_fn=collate)
-    query_loader = DataLoader(Lines(query), batch_size=args.batch_size, collate_fn=collate)
+    train_loader = DataLoader(support, batch_size=args.batch_size, shuffle=True, collate_fn=collate.paths)
+    query_loader = DataLoader(query, batch_size=args.batch_size, collate_fn=collate.paths)
 
     def score(enabled):
-        return evaluate(model, query_loader, processor, args.device, enabled, args.max_length, args.beams)
+        return evaluate(model, query_loader, processor, args.device, enabled, args.max_length,
+                        args.beams, cache=cache)
 
     # Setup
     output = Path(args.output)
@@ -97,7 +115,7 @@ def run_writer(args, support, query, processor, backbone):
     if args.load_prompt:
         model.load_prompt(args.load_prompt, args.writer_id)
     else:
-        results["losses"] = train(model, train_loader, args.device, args.epochs, args.lr)
+        results["losses"] = train(model, train_loader, args.device, args.epochs, args.lr, cache=cache)
     model.save_prompt(output / "prompt.pt", args.writer_id)
     results["optimized_prompt"] = score(True)
 

@@ -52,6 +52,11 @@ def split_rows(rows, manifest, writer_id, shots, seed, min_query_size):
     return support, query
 
 
+def load_image(path):
+    with Image.open(path) as image:
+        return image.convert("RGB")
+
+
 class Lines(Dataset):
     def __init__(self, rows):
         self.rows = rows
@@ -61,8 +66,7 @@ class Lines(Dataset):
 
     def __getitem__(self, index):
         row = self.rows[index]
-        with Image.open(row["image"]) as image:
-            return image.convert("RGB"), row["text"]
+        return load_image(row["image"]), row["text"]
 
 
 class Collator:
@@ -72,11 +76,18 @@ class Collator:
     def __call__(self, batch):
         images, texts = zip(*batch)
         pixels = self.processor(images=list(images), return_tensors="pt").pixel_values
+        return pixels, self._labels(texts), list(texts)
+
+    def paths(self, rows):
+        paths = [row["image"] for row in rows]
+        texts = [row["text"] for row in rows]
+        return paths, self._labels(texts), texts
+
+    def _labels(self, texts):
         tokenizer = self.processor.tokenizer
         # The decoder supplies the start token. Its first target is text (or EOS for an empty line).
         tokens = tokenizer(list(texts), add_special_tokens=False).input_ids
         if any(len(ids) + 1 > self.max_length for ids in tokens):
             raise ValueError("Label too long; increase max_length (labels are never truncated)")
         targets = [torch.tensor([*ids, tokenizer.eos_token_id], dtype=torch.long) for ids in tokens]
-        labels = pad_sequence(targets, batch_first=True, padding_value=-100)
-        return pixels, labels, list(texts)
+        return pad_sequence(targets, batch_first=True, padding_value=-100)

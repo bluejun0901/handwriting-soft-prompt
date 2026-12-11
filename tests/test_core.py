@@ -1,4 +1,5 @@
 import json
+from argparse import Namespace
 
 import pytest
 import torch
@@ -15,6 +16,8 @@ from transformers import (
 )
 
 from htr.data import Collator, read_split
+from htr.encoder_cache import EncoderCache
+from htr.experiment import run_writer
 from htr.model import WriterPrompt
 
 
@@ -71,7 +74,8 @@ def test_gradient_freeze_generation_and_roundtrip(tmp_path):
         restored.load_prompt(path, "bob")
 
 
-def test_collator_aligns_targets_with_trocr_generation(tmp_path):
+@pytest.fixture
+def processor(tmp_path):
     vocab = tmp_path / "vocab.json"
     vocab.write_text(json.dumps({"<pad>": 0, "<s>": 1, "</s>": 2, "a": 3, "b": 4,
                                 "<unk>": 5, "<mask>": 6}), encoding="utf-8")
@@ -79,7 +83,10 @@ def test_collator_aligns_targets_with_trocr_generation(tmp_path):
     merges.write_text("#version: 0.2\n", encoding="utf-8")
     tokenizer = RobertaTokenizer(vocab_file=str(vocab), merges_file=str(merges))
     image_processor = ViTImageProcessor(size={"height": 16, "width": 16})
-    processor = TrOCRProcessor(image_processor=image_processor, tokenizer=tokenizer)
+    return TrOCRProcessor(image_processor=image_processor, tokenizer=tokenizer)
+
+
+def test_collator_aligns_targets_with_trocr_generation(processor):
     image = Image.new("RGB", (16, 16))
 
     collate = Collator(processor, max_length=3)
@@ -91,6 +98,81 @@ def test_collator_aligns_targets_with_trocr_generation(tmp_path):
 
     with pytest.raises(ValueError, match="Label too long"):
         collate([(image, "aba")])
+
+
+@pytest.mark.parametrize("raw_storage_edit", [False, True])
+def test_encoder_cache_invalidates_changed_weights(tmp_path, processor, raw_storage_edit):
+    images = [tmp_path / f"{index}.png" for index in range(2)]
+    for path, color in zip(images, ("black", "red"), strict=True):
+        Image.new("RGB", (16, 16), color).save(path)
+
+    model = tiny()
+    cache = EncoderCache(model, processor.image_processor, "cpu", tmp_path / "cache")
+    batches = []
+    encoder = model.backbone.encoder
+    encoder.register_forward_hook(lambda _, __, output: batches.append(len(output.last_hidden_state)))
+
+    first = cache.encode(images[:1])
+    with torch.no_grad():
+        model.prompt.add_(1)
+    reordered = cache.encode(images[::-1])
+    torch.testing.assert_close(first[0], reordered[1])
+    assert batches == [1, 1]
+
+    weight = encoder.embeddings.cls_token
+    if raw_storage_edit:
+        # Raw storage edits bypass version counters and are detected at the next phase.
+        weight.data[0, 0, 0].add_(1)
+        cache.refresh()
+    else:
+        with torch.no_grad():
+            weight[0, 0, 0].add_(1)
+    changed = cache.encode(images[:1])
+    assert not torch.allclose(first, changed)
+    assert batches == [1, 1, 1]
+
+    with torch.no_grad():
+        weight[0, 0, 0].add_(1)
+    assert not torch.allclose(cache.encode(images[:1]), changed)
+    assert batches == [1, 1, 1, 1]
+    assert len(list((tmp_path / "cache").rglob("*.pt"))) == 2
+
+
+def test_encoder_cache_bypasses_trainable_encoder(tmp_path, processor):
+    path = tmp_path / "image.png"
+    Image.new("RGB", (16, 16)).save(path)
+    model = tiny()
+    model.backbone.encoder.embeddings.cls_token.requires_grad_(True)
+    directory = tmp_path / "cache"
+    cache = EncoderCache(model, processor.image_processor, "cpu", directory)
+    assert cache.encode([path]).requires_grad
+    assert not directory.exists()
+
+
+def test_writer_run_reuses_encoder_outputs(tmp_path, processor, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    rows = []
+    for index in range(3):
+        path = tmp_path / f"{index}.png"
+        Image.new("RGB", (16, 16), (index, 0, 0)).save(path)
+        rows.append({"image": str(path), "text": "a"})
+
+    args = Namespace(prompt_length=3, model_id="tiny", device="cpu", batch_size=2,
+                     max_length=3, beams=1, output="runs/first", writer_id="test",
+                     load_prompt=None, epochs=2, lr=0.01)
+    backbone = tiny().backbone
+    batches = []
+    backbone.encoder.register_forward_hook(
+        lambda _, __, output: batches.append(len(output.last_hidden_state))
+    )
+    first = run_writer(args, rows[:2], rows[2:], processor, backbone)
+    assert len(first["losses"]) == 2
+    assert batches == [1, 2]
+
+    args.output = "runs/second"
+    args.batch_size = 1
+    run_writer(args, rows[1:], rows[:1], processor, backbone)
+    assert batches == [1, 2]
 
 
 @pytest.mark.parametrize("json_array", [False, True])
