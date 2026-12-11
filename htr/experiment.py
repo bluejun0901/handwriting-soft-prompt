@@ -10,16 +10,16 @@ from transformers import TrOCRProcessor, VisionEncoderDecoderModel, set_seed
 from .data import Collator, Lines, read_split
 from .model import WriterPrompt
 
-LOSS_OBJECTIVE = "token_aligned_cross_entropy"
-
 
 def train(model, loader, device, epochs, lr):
     model.train()
     optimizer = torch.optim.AdamW([model.prompt], lr=lr, weight_decay=0)
     losses = []
     for _ in range(epochs):
-        total = 0
+        total_loss = 0.0
+        total_tokens = 0
         for pixels, labels, _ in loader:
+            valid_tokens = labels.ne(-100).sum().item()
             optimizer.zero_grad(set_to_none=True)
             loss = model(pixels.to(device), labels.to(device)).loss
             if not torch.isfinite(loss):
@@ -28,8 +28,9 @@ def train(model, loader, device, epochs, lr):
             if model.prompt.grad is None or not torch.isfinite(model.prompt.grad).all():
                 raise RuntimeError("Missing/non-finite prompt gradient")
             optimizer.step()
-            total += loss.item() * len(pixels)
-        losses.append(total / len(loader.dataset))
+            total_loss += loss.item() * valid_tokens
+            total_tokens += valid_tokens
+        losses.append(total_loss / total_tokens)
     return losses
 
 
@@ -65,7 +66,7 @@ def validate_settings(parser, args):
 
 
 def load_backbone(args):
-    processor = TrOCRProcessor.from_pretrained(args.model_id)
+    processor = TrOCRProcessor.from_pretrained(args.model_id, use_fast=False)
     backbone = VisionEncoderDecoderModel.from_pretrained(args.model_id)
     backbone.config.decoder_start_token_id = processor.tokenizer.eos_token_id
     backbone.config.pad_token_id = processor.tokenizer.pad_token_id
@@ -96,7 +97,6 @@ def run_writer(args, support, query, processor, backbone):
     if args.load_prompt:
         model.load_prompt(args.load_prompt, args.writer_id)
     else:
-        results["loss_objective"] = LOSS_OBJECTIVE
         results["losses"] = train(model, train_loader, args.device, args.epochs, args.lr)
     model.save_prompt(output / "prompt.pt", args.writer_id)
     results["optimized_prompt"] = score(True)

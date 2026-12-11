@@ -52,8 +52,6 @@ corpus CER/WER를 기록합니다. 점수는 비율이며 낮을수록 좋습니
 원본 모델 가중치는 포함하지 않습니다. 필자마다 별도 output 경로를 사용하세요.
 
 학습 loss는 각 출력 위치와 같은 위치의 정답 토큰을 비교하고 패딩을 제외합니다.
-새 학습 결과는 `results.json`의 `loss_objective`에 학습 방식을 기록합니다.
-전체 저자 집계는 학습 방식이 모두 같을 때 해당 값을 표시합니다.
 
 ```bash
 uv run python main.py --manifest data/lines.jsonl --writer-id 000 \
