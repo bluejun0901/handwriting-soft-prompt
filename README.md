@@ -51,7 +51,8 @@ corpus CER/WER를 기록합니다. 점수는 비율이며 낮을수록 좋습니
 초기/최종 프롬프트는 initial_prompt.pt / prompt.pt에 독립 저장되며
 원본 모델 가중치는 포함하지 않습니다. 필자마다 별도 output 경로를 사용하세요.
 
-학습 loss는 각 출력 위치와 같은 위치의 정답 토큰을 비교하고 패딩을 제외합니다.
+학습 정답은 첫 텍스트 토큰부터 문장 끝 토큰(`</s>`)까지입니다. 디코더는 시작
+토큰을 입력으로 받고, 학습 loss는 정답의 패딩 위치를 제외합니다.
 
 ```bash
 uv run python main.py --manifest data/lines.jsonl --writer-id 000 \
@@ -82,8 +83,10 @@ uv run python -m htr.all_writers --manifest data/lines.jsonl \
 저자별 결과와 프롬프트는 `runs/all-writers/<writer_id>/`에 저장됩니다.
 `summary.json`에는 전체, 기본 분할, 조정 분할의 corpus CER/WER와 저자별
 CER/WER의 평균이 기록됩니다. `writer_metrics.csv`에는 저자별 점수가 들어 있습니다.
-설정과 저자별 분할이 같으면 기존 완료 결과를 재사용합니다. 여러 GPU에서 실행할
-때는 각 프로세스에 같은 `--shards N`과 서로 다른 `--shard INDEX`(0부터 시작)를
+설정과 저자별 분할이 같으면 기존 완료 결과를 재사용합니다. 정답에서 `<s>`를 제거한
+방식으로 다시 학습하려면 전체 저자 실험과 스윕 모두 새 `--output` 경로를 지정하세요.
+여러 GPU에서 실행할 때는 각 프로세스에 같은 `--shards N`과 서로 다른
+`--shard INDEX`(0부터 시작)를
 지정하고, 모두 끝나면 같은 실험 설정으로 `--summary-only`를 실행하세요.
 
 ### 하이퍼파라미터 스윕

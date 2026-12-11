@@ -2,9 +2,19 @@ import json
 
 import pytest
 import torch
-from transformers import TrOCRConfig, TrOCRForCausalLM, ViTConfig, ViTModel, VisionEncoderDecoderModel
+from PIL import Image
+from transformers import (
+    RobertaTokenizer,
+    TrOCRConfig,
+    TrOCRForCausalLM,
+    TrOCRProcessor,
+    ViTConfig,
+    ViTImageProcessor,
+    ViTModel,
+    VisionEncoderDecoderModel,
+)
 
-from htr.data import read_split
+from htr.data import Collator, read_split
 from htr.model import WriterPrompt
 
 
@@ -59,6 +69,28 @@ def test_gradient_freeze_generation_and_roundtrip(tmp_path):
     torch.testing.assert_close(restored(pixels, labels).logits, expected)
     with pytest.raises(ValueError):
         restored.load_prompt(path, "bob")
+
+
+def test_collator_aligns_targets_with_trocr_generation(tmp_path):
+    vocab = tmp_path / "vocab.json"
+    vocab.write_text(json.dumps({"<pad>": 0, "<s>": 1, "</s>": 2, "a": 3, "b": 4,
+                                "<unk>": 5, "<mask>": 6}), encoding="utf-8")
+    merges = tmp_path / "merges.txt"
+    merges.write_text("#version: 0.2\n", encoding="utf-8")
+    tokenizer = RobertaTokenizer(vocab_file=str(vocab), merges_file=str(merges))
+    image_processor = ViTImageProcessor(size={"height": 16, "width": 16})
+    processor = TrOCRProcessor(image_processor=image_processor, tokenizer=tokenizer)
+    image = Image.new("RGB", (16, 16))
+
+    collate = Collator(processor, max_length=3)
+    _, labels, texts = collate([(image, "ab"), (image, "a"), (image, "")])
+    assert texts == ["ab", "a", ""]
+    assert labels.tolist() == [[3, 4, 2], [3, 2, -100], [2, -100, -100]]
+    decoder_inputs = tiny().backbone.prepare_decoder_input_ids_from_labels(labels)
+    assert decoder_inputs.tolist() == [[2, 3, 4], [2, 3, 2], [2, 2, 0]]
+
+    with pytest.raises(ValueError, match="Label too long"):
+        collate([(image, "aba")])
 
 
 @pytest.mark.parametrize("json_array", [False, True])

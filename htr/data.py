@@ -4,6 +4,7 @@ from pathlib import Path
 
 import torch
 from PIL import Image
+from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 
 
@@ -71,8 +72,11 @@ class Collator:
     def __call__(self, batch):
         images, texts = zip(*batch)
         pixels = self.processor(images=list(images), return_tensors="pt").pixel_values
-        encoded = self.processor.tokenizer(list(texts), padding=True, return_tensors="pt")
-        if encoded.input_ids.shape[1] > self.max_length:
+        tokenizer = self.processor.tokenizer
+        # The decoder supplies the start token. Its first target is text (or EOS for an empty line).
+        tokens = tokenizer(list(texts), add_special_tokens=False).input_ids
+        if any(len(ids) + 1 > self.max_length for ids in tokens):
             raise ValueError("Label too long; increase max_length (labels are never truncated)")
-        labels = encoded.input_ids.masked_fill(encoded.attention_mask == 0, -100)
+        targets = [torch.tensor([*ids, tokenizer.eos_token_id], dtype=torch.long) for ids in tokens]
+        labels = pad_sequence(targets, batch_first=True, padding_value=-100)
         return pixels, labels, list(texts)
