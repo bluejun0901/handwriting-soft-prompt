@@ -1,4 +1,4 @@
-"""Learn a shared TrOCR backbone and soft-prompt initialization across writers."""
+"""Learn a shared soft-prompt initialization and optionally tune TrOCR across writers."""
 
 import argparse
 import json
@@ -13,11 +13,16 @@ from transformers import set_seed
 
 from .all_writers import aggregate, writer_rows
 from .data import Collator, Lines, normalize_rows, split_rows
-from .experiment import DEFAULT_EVAL_BATCH_SIZE, evaluate, load_backbone
+from .encoder_cache import EncoderCache
+from .experiment import (
+    DEFAULT_EVAL_BATCH_SIZE, DEFAULT_PROMPT_EPOCHS, DEFAULT_PROMPT_LR, evaluate, load_backbone,
+)
+from .experiment import train as tune_prompt
 from .model import DEFAULT_MODEL_ID, WriterPrompt
 
 
-CONDITIONS = ("initial_prompt", "adapted_prompt")
+CONDITIONS = ("initial_prompt", "adapted_prompt", "random_adapted_prompt")
+TRAINING_LOG = "training_log.json"
 TRAIN_DEFAULTS = {"manifest": "data/lines.jsonl", "shots": 5, "inner_steps": 5, "inner_lr": 0.05,
                   "batch_size": 2, "max_length": 128, "seed": 42}
 
@@ -87,12 +92,11 @@ def backpropagate_query(model, query_loader, adapted, args, writer_count):
 
 def meta_train(model, writers, training_ids, collate, args):
     model.train()
-    optimizer = torch.optim.AdamW([
-        {"params": model.backbone.parameters(), "lr": args.backbone_lr},
-        {"params": [model.prompt], "lr": args.prompt_lr},
-    ], weight_decay=0)
+    groups = [{"params": [model.prompt], "lr": args.prompt_lr}]
+    if not model.freeze_backbone:
+        groups.insert(0, {"params": model.backbone.parameters(), "lr": args.backbone_lr})
+    optimizer = torch.optim.AdamW(groups, weight_decay=0)
     rng = random.Random(args.seed)
-    history = []
     for epoch in range(1, args.meta_epochs + 1):
         order = rng.sample(training_ids, len(training_ids))
         epoch_loss = 0.0
@@ -110,25 +114,36 @@ def meta_train(model, writers, training_ids, collate, args):
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
         mean_loss = epoch_loss / len(training_ids)
-        history.append(mean_loss)
         print(f"Meta-epoch {epoch}/{args.meta_epochs} | query loss {mean_loss:.6f}", flush=True)
-    return history
+        yield mean_loss
 
 
-def evaluate_writers(model, writers, held_out_ids, processor, collate, args):
+def evaluate_writers(model, writers, held_out_ids, processor, collate, args, random_prompt):
     eligible = [writer for writer in held_out_ids if len(writers[writer]) > args.shots]
     model.eval()
+    tuning_model = WriterPrompt(model.backbone, args.prompt_length, args.model_id).to(args.device)
+    cache = EncoderCache(model.backbone.encoder, processor.image_processor, args.device,
+                         "runs/encoder-cache", verify_once=True)
     results = []
     for writer in eligible:
         support_rows, query_rows = split_rows(writers[writer], args.manifest, writer, args.shots,
                                              args.seed, min_query_size=1)
-        support = DataLoader(Lines(support_rows), batch_size=args.batch_size, collate_fn=collate)
-        query = DataLoader(Lines(query_rows), batch_size=args.eval_batch_size, collate_fn=collate)
-        adapted = adapt_prompt(model, support, args)
-        scoring_args = (model, query, processor, args.device, True, args.max_length, args.beams)
-        results.append({"writer_id": writer, "support": support_rows, "test": query_rows,
-                        "initial_prompt": evaluate(*scoring_args),
-                        "adapted_prompt": evaluate(*scoring_args, prompt=adapted)})
+        shuffle = torch.Generator()
+        support = DataLoader(support_rows, batch_size=args.batch_size, shuffle=True,
+                             generator=shuffle, collate_fn=collate.paths)
+        query = DataLoader(query_rows, batch_size=args.eval_batch_size, collate_fn=collate.paths)
+        scoring_args = (query, processor, args.device, True, args.max_length, args.beams)
+        result = {"writer_id": writer, "support": support_rows, "test": query_rows,
+                  "initial_prompt": evaluate(model, *scoring_args, cache=cache)}
+        for condition, initial in (("adapted_prompt", model.prompt),
+                                   ("random_adapted_prompt", random_prompt)):
+            with torch.no_grad():
+                tuning_model.prompt.copy_(initial)
+            shuffle.manual_seed(args.seed)
+            tune_prompt(tuning_model, support, args.device, args.epochs, args.lr, cache=cache)
+            result[condition] = evaluate(tuning_model, *scoring_args, cache=cache)
+        results.append(result)
+        cache.outputs.clear()
         print(f"Evaluated writer {writer} ({len(results)}/{len(eligible)})", flush=True)
     return {"writers": results, "summary": aggregate(results, conditions=CONDITIONS),
             "skipped_writer_ids": sorted(set(held_out_ids) - set(eligible))}
@@ -142,13 +157,26 @@ def write_artifact(path, write):
         temporary.replace(path)
 
 
+def write_json(path, data):
+    write_artifact(path, lambda temporary: temporary.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"))
+
+
+def load_checkpoint(path):
+    weights = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    if "config" in weights:
+        return weights["model_state_dict"], weights
+    log_path = path.with_name(TRAINING_LOG)
+    if not log_path.is_file():
+        raise ValueError(f"Keep the training log {log_path} alongside the checkpoint {path}.")
+    return weights["model_state_dict"], json.loads(log_path.read_text(encoding="utf-8"))
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
     common.add_argument("--manifest")
     common.add_argument("--support-size", "--shots", dest="shots", type=int)
-    common.add_argument("--inner-steps", type=int, help="Prompt SGD steps per support set")
-    common.add_argument("--inner-lr", type=float)
     common.add_argument("--batch-size", type=int, help="Images per forward pass for adaptation/training")
     common.add_argument("--max-length", type=int)
     common.add_argument("--seed", type=int)
@@ -156,11 +184,16 @@ def parse_args(argv=None):
 
     commands = parser.add_subparsers(dest="command", required=True)
     train = commands.add_parser("train", parents=[common], help="Train on a writer-level split")
+    train.add_argument("--inner-steps", type=int, default=argparse.SUPPRESS,
+                       help="Prompt SGD steps per support set")
+    train.add_argument("--inner-lr", type=float, default=argparse.SUPPRESS)
     train.add_argument("--model-id", default=DEFAULT_MODEL_ID)
     train.add_argument("--prompt-length", type=int, default=16)
     train.add_argument("--meta-epochs", type=int, default=3)
     train.add_argument("--meta-batch-size", type=int, default=2, help="Writers per outer update")
     train.add_argument("--query-size", type=int, default=5, help="Query rows sampled per episode")
+    train.add_argument("--freeze-backbone", action="store_true",
+                       help="Keep TrOCR fixed and meta-learn only the initial prompt")
     train.add_argument("--backbone-lr", type=float, default=1e-5)
     train.add_argument("--prompt-lr", type=float, default=0.003)
     train.add_argument("--eval-fraction", type=float, default=0.2, help="Fraction of writers held out")
@@ -168,6 +201,9 @@ def parse_args(argv=None):
 
     score = commands.add_parser("evaluate", parents=[common], help="Evaluate on checkpoint's held-out writers")
     score.add_argument("--checkpoint", required=True)
+    score.add_argument("--epochs", type=int, default=DEFAULT_PROMPT_EPOCHS, help="AdamW epochs per writer")
+    score.add_argument("--lr", type=float, default=DEFAULT_PROMPT_LR, help="AdamW prompt learning rate")
+    score.set_defaults(adaptation_optimizer="adamw")
     score.add_argument("--eval-batch-size", type=int, default=DEFAULT_EVAL_BATCH_SIZE)
     score.add_argument("--beams", type=int, default=1)
     score.add_argument("--output", default="runs/meta-eval")
@@ -178,12 +214,12 @@ def parse_args(argv=None):
 
 
 def validate_settings(args):
-    sizes = ("shots", "inner_steps", "batch_size", "max_length", "prompt_length",
+    sizes = ("shots", "inner_steps", "batch_size", "max_length", "prompt_length", "epochs",
              "meta_epochs", "meta_batch_size", "query_size", "eval_batch_size", "beams")
     for name in sizes:
         if getattr(args, name, 1) < 1:
             raise ValueError(f"{name} must be positive")
-    for name in ("inner_lr", "backbone_lr", "prompt_lr"):
+    for name in ("inner_lr", "backbone_lr", "prompt_lr", "lr"):
         value = getattr(args, name, 1.0)
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"{name} must be finite and positive")
@@ -194,15 +230,15 @@ def validate_settings(args):
 
 
 def run(args):
-    checkpoint = None
-    if args.command == "evaluate":
-        checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True, mmap=True)
-        args = argparse.Namespace(**{**checkpoint["config"], **vars(args)})
+    training = args.command == "train"
+    if not training:
+        weights, log = load_checkpoint(Path(args.checkpoint))
+        args = argparse.Namespace(**{"freeze_backbone": False, **log["config"], **vars(args)})
     validate_settings(args)
     set_seed(args.seed)
     writers = read_writers(args.manifest)
     output = Path(args.output)
-    if checkpoint is None:
+    if training:
         candidates, held_out = partition_writers(writers, args.eval_fraction, args.seed)
         training_ids = [writer for writer in candidates
                         if len(writers[writer]) >= args.shots + args.query_size]
@@ -211,8 +247,11 @@ def run(args):
         path = output / "meta_init.pt"
         if path.exists():
             raise ValueError(f"A checkpoint already exists at {path}. Use a different output directory.")
+        log_path = output / TRAINING_LOG
+        if log_path.exists():
+            raise ValueError(f"A training log already exists at {log_path}. Use a different output directory.")
     else:
-        held_out = checkpoint["held_out_writer_ids"]
+        held_out = log["held_out_writer_ids"]
         missing = sorted(set(held_out) - writers.keys())
         if missing:
             raise ValueError(f"Manifest is missing held-out writers: {', '.join(missing)}")
@@ -222,24 +261,35 @@ def run(args):
 
     processor, backbone = load_backbone(args)
     model = WriterPrompt(backbone, args.prompt_length, args.model_id,
-                         freeze_backbone=checkpoint is not None).to(args.device)
+                         freeze_backbone=not training or args.freeze_backbone).to(args.device)
     collate = Collator(processor, args.max_length)
-    if checkpoint is None:
+    if training:
+        log = {"config": vars(args), "query_losses": [], "training_writer_ids": training_ids,
+               "held_out_writer_ids": held_out,
+               "skipped_training_writer_ids": sorted(set(candidates) - set(training_ids))}
+        output.mkdir(parents=True, exist_ok=True)
+        # Claim the log before training so concurrent runs cannot pair mismatched artifacts.
+        with log_path.open("x", encoding="utf-8") as handle:
+            json.dump(log, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
         print(f"Training writers {len(training_ids)}/{len(candidates)} | held-out writers {len(held_out)}",
               flush=True)
-        losses = meta_train(model, writers, training_ids, collate, args)
-        state = {"config": vars(args), "model_state_dict": model.state_dict(), "query_losses": losses,
-                 "training_writer_ids": training_ids, "held_out_writer_ids": held_out,
-                 "skipped_training_writer_ids": sorted(set(candidates) - set(training_ids))}
-        write_artifact(path, lambda temporary: torch.save(state, temporary))
+        print(f"Training log {log_path}", flush=True)
+        for loss in meta_train(model, writers, training_ids, collate, args):
+            log["query_losses"].append(loss)
+            write_json(log_path, log)
+        weights = {"prompt": model.prompt.detach().cpu()} if args.freeze_backbone else model.state_dict()
+        write_artifact(path, lambda temporary: torch.save({"model_state_dict": weights}, temporary))
         print(f"Saved {path}", flush=True)
         return
-    model.load_state_dict(checkpoint["model_state_dict"])
-    results = evaluate_writers(model, writers, held_out, processor, collate, args)
+    if args.freeze_backbone and weights.keys() != {"prompt"}:
+        raise ValueError("Expected only the prompt tensor in a frozen-backbone checkpoint")
+    random_prompt = model.prompt.detach().clone()
+    model.load_state_dict(weights, strict=not args.freeze_backbone)
+    results = evaluate_writers(model, writers, held_out, processor, collate, args, random_prompt)
     results["config"] = vars(args)
     results["held_out_writer_ids"] = held_out
-    write_artifact(output / "results.json", lambda path: path.write_text(
-        json.dumps(results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"))
+    write_json(output / "results.json", results)
     print(json.dumps(results["summary"], indent=2), flush=True)
 
 

@@ -14,6 +14,8 @@ from .model import DEFAULT_MODEL_ID, WriterPrompt
 
 
 DEFAULT_EVAL_BATCH_SIZE = 8
+DEFAULT_PROMPT_EPOCHS = 40
+DEFAULT_PROMPT_LR = 0.003
 
 
 def _encoder_inputs(batch, device, cache):
@@ -71,13 +73,13 @@ def add_experiment_arguments(parser):
                         help="Number of support rows to sample (default: 5)")
     parser.add_argument("--min-query-size", type=int, default=1,
                         help="Minimum number of query rows after sampling support (default: 1)")
-    for name, default in [("prompt-length", 16), ("epochs", 40),
+    for name, default in [("prompt-length", 16), ("epochs", DEFAULT_PROMPT_EPOCHS),
                           ("batch-size", 2), ("eval-batch-size", DEFAULT_EVAL_BATCH_SIZE),
                           ("seed", 42), ("max-length", 128), ("beams", 1)]:
         parser.add_argument("--" + name, type=int, default=default)
     parser.add_argument("--use-cache", action=argparse.BooleanOptionalAction, default=True,
                         help="Reuse frozen encoder outputs (default: enabled)")
-    parser.add_argument("--lr", type=float, default=0.003)
+    parser.add_argument("--lr", type=float, default=DEFAULT_PROMPT_LR)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
 
 

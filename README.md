@@ -135,8 +135,9 @@ uv run python scritps/sweep.py --lr 0.0003 0.001 0.003 --prompt-length 8 16 --ep
 메타 학습은 저자마다 하나의 태스크를 만드는 First-Order MAML 방식입니다.
 각 에피소드에서 서로 겹치지 않는 support와 query를 뽑습니다.
 support에 대해 SGD를 적용해 해당 저자의 임시 프롬프트를 만든 다음, 그 프롬프트로
-계산한 query loss로 **TrOCR 인코더·디코더 전체와 공유 초기 프롬프트**를 AdamW로
-갱신합니다. AdamW 업데이트 전에 전체 그래디언트 노름을 1로 제한합니다.
+계산한 query loss로 기본적으로 **TrOCR 인코더·디코더 전체와 공유 초기 프롬프트**를
+AdamW로 갱신합니다. `--freeze-backbone`을 지정하면 TrOCR를 고정하고 **공유 초기
+프롬프트만** 갱신합니다. AdamW 업데이트 전에 전체 그래디언트 노름을 1로 제한합니다.
 [First-Order MAML 참고 논문](https://arxiv.org/abs/1803.02999)
 
 ```bash
@@ -147,26 +148,44 @@ uv run python -m htr.meta_learning train --manifest data/lines.jsonl \
   --backbone-lr 1e-5 --prompt-lr 0.003
 ```
 
+백본을 고정한 실험은 별도 출력 경로에서 실행할 수 있습니다.
+
+```bash
+uv run python -m htr.meta_learning train --manifest data/lines.jsonl \
+  --freeze-backbone --output runs/meta-prompt-only
+```
+
 같은 manifest와 `--seed`로 `--eval-fraction`(기본 0.2)만큼의 저자를 평가용으로
 분리합니다. 메타 학습은 epoch마다 각 학습 저자의 support와 query를 다시 뽑으며,
 `--meta-batch-size`명의 query loss를 평균 내어 한 번 갱신합니다. `--batch-size`는
 한 번에 모델에 넣는 이미지 수입니다. 정해진 수의 에피소드용 행이 부족한 저자는
-학습에서 제외합니다. `meta_init.pt`에 모델 전체 가중치, 초기 프롬프트, 저자 분할,
-실험 설정과 epoch별 query loss를 저장합니다. 설정을 바꿔 다시 학습할 때는 새 출력
-경로를 사용하세요.
+학습에서 제외합니다.
+
+- `meta_init.pt`에는 학습된 가중치를 저장합니다. `--freeze-backbone` 모드에서는 초기
+  프롬프트 텐서만 저장하며, 평가 시 `--model-id`에 해당하는 원본 TrOCR를 불러옵니다.
+- `training_log.json`에는 실험 설정과 저자 분할을 기록하고 매 epoch가 끝날 때
+  `query_losses`에 값을 추가합니다.
+
+각 학습 실행에 별도 출력 경로를 사용하세요. 새 체크포인트를 평가하거나 옮길 때는
+`meta_init.pt`와 `training_log.json`을 같은 폴더에 두세요. 설정과 로그가 들어 있는
+이전 체크포인트도 같은 평가 명령으로 읽을 수 있습니다.
 
 ```bash
 uv run python -m htr.meta_learning evaluate \
   --checkpoint runs/meta-learning/meta_init.pt --output runs/meta-eval
 ```
 
-평가는 체크포인트에 기록된 평가 저자만 대상으로 합니다. 저자마다 모델 가중치를
-고정한 채 support로 프롬프트를 적응시키고, 같은 query에서 `initial_prompt`와
-`adapted_prompt`의 CER·WER를 비교합니다. 평가 query는 support를 제외한 모든
-행입니다. `results.json`에 저자별 support/query, 정답, 예측, CER·WER와
-corpus/저자 평균 점수를 저장합니다. 평가에는 저장된 manifest와 적응 설정을
-기본으로 사용합니다. `evaluate`에서도 `--support-size`, `--inner-steps`, `--inner-lr`,
-`--seed`를 지정할 수 있어 같은 평가 저자에서 다른 적응 조건을 비교할 수 있습니다.
+평가는 학습 시 지정한 평가 저자만 대상으로 합니다. 저자마다 같은 백본과 support를
+사용해 메타 학습 초기화와 무작위 초기화에 동일한 학습 순서로 프롬프트 튜닝을 적용합니다.
+튜닝은 스윕과 같은 AdamW 학습 루프를 사용하며, 기본 학습률은 0.003, 학습 횟수는
+40 epoch입니다. `evaluate`의 `--lr`, `--epochs`로 이 값을 바꿀 수 있습니다.
+`--inner-steps`, `--inner-lr`는 메타 학습 중 SGD에 쓰는 `train` 옵션입니다.
+
+같은 query에서 `initial_prompt`(튜닝 전 메타 초기화), `adapted_prompt`(튜닝 후 메타
+초기화), `random_adapted_prompt`(튜닝 후 무작위 초기화)의 CER·WER를 비교합니다.
+평가 query는 support를 제외한 모든 행입니다. `results.json`에 저자별 support/query,
+정답, 예측, CER·WER와 corpus/저자 평균 점수를 저장합니다. manifest, support 크기,
+배치 크기, seed는 체크포인트의 학습 설정을 따르며 평가 명령에서 지정할 수 있습니다.
 체크포인트를 불러올 때는 학습에 사용한 `--model-id`의 모델 설정과 프로세서가 필요합니다.
 
 ## 구조 및 검증 범위

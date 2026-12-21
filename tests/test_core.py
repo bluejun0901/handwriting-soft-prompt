@@ -238,7 +238,8 @@ def test_balanced_writer_shards_cover_all_jobs():
     assert [sum(len(query) for _, _, query in shard) for shard in shards] == [15, 15]
 
 
-def test_meta_learning_trains_and_reloads_backbone_and_prompt(tmp_path, processor, monkeypatch):
+@pytest.mark.parametrize("mode", ["joint", "frozen", "legacy"])
+def test_meta_learning_trains_and_reloads_checkpoint(tmp_path, processor, monkeypatch, mode):
     manifest = tmp_path / "lines.json"
     rows = []
     for writer, color in (("alice", "black"), ("bob", "red"), ("carol", "blue")):
@@ -257,34 +258,74 @@ def test_meta_learning_trains_and_reloads_backbone_and_prompt(tmp_path, processo
 
     monkeypatch.setattr(meta_learning, "load_backbone", load_tiny)
     out = tmp_path / "train"
+    freeze_backbone = mode == "frozen"
+    flags = ["--freeze-backbone"] if freeze_backbone else []
     meta_learning.main(["train", "--manifest", str(manifest), "--output", str(out),
                         "--model-id", "tiny", "--device", "cpu", "--meta-epochs", "1",
                         "--prompt-length", "3", "--inner-steps", "2", "--shots", "1",
-                        "--query-size", "2", "--batch-size", "1", "--max-length", "3"])
+                        "--query-size", "2", "--batch-size", "1", "--max-length", "3", *flags])
     path = out / "meta_init.pt"
     checkpoint = torch.load(path, weights_only=True)
-    initial = tiny().state_dict()
+    log = json.loads((out / "training_log.json").read_text())
+    initial = WriterPrompt(tiny().backbone, 3, "tiny").state_dict()
     trained = checkpoint["model_state_dict"]
-    assert len(checkpoint["query_losses"]) == 1
-    assert len(checkpoint["held_out_writer_ids"]) == 1
-    assert set(checkpoint["training_writer_ids"]).isdisjoint(checkpoint["held_out_writer_ids"])
+    assert checkpoint.keys() == {"model_state_dict"}
+    assert len(log["query_losses"]) == 1
+    assert log["config"]["freeze_backbone"] is freeze_backbone
+    assert len(log["held_out_writer_ids"]) == 1
+    assert set(log["training_writer_ids"]).isdisjoint(log["held_out_writer_ids"])
     assert not torch.equal(initial["prompt"], trained["prompt"])
-    for prefix in ("backbone.encoder.", "backbone.decoder."):
-        assert any(not torch.equal(initial[name], trained[name]) for name in initial if name.startswith(prefix))
+    if freeze_backbone:
+        assert trained.keys() == {"prompt"}
+        for name, value in base_checkpoints[0].backbone.state_dict().items():
+            assert torch.equal(value, initial[f"backbone.{name}"])
+        assert all(parameter.grad is None for parameter in base_checkpoints[0].backbone.parameters())
+    else:
+        for prefix in ("backbone.encoder.", "backbone.decoder."):
+            assert any(not torch.equal(initial[name], trained[name])
+                       for name in initial if name.startswith(prefix))
+
+    if mode == "legacy":
+        path = tmp_path / "legacy.pt"
+        log["config"].pop("freeze_backbone")
+        torch.save({**log, **checkpoint}, path)
 
     score = tmp_path / "score"
+    original_evaluate = meta_learning.evaluate_writers
+    original_tune = meta_learning.tune_prompt
+    tuning_starts = []
+
+    def check_prompt(model, *args):
+        torch.testing.assert_close(model.prompt, trained["prompt"])
+        return original_evaluate(model, *args)
+
+    def track_tuning(model, loader, device, epochs, lr, *, cache):
+        assert (epochs, lr) == (40, 0.003)
+        tuning_starts.append((model.prompt.detach().clone(), loader.generator.get_state()))
+        return original_tune(model, loader, device, epochs, lr, cache=cache)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(meta_learning, "evaluate_writers", check_prompt)
+    monkeypatch.setattr(meta_learning, "tune_prompt", track_tuning)
     meta_learning.main(["evaluate", "--checkpoint", str(path), "--output", str(score),
                         "--device", "cpu"])
     results = json.loads((score / "results.json").read_text())
     [writer] = results["writers"]
-    assert [writer["writer_id"]] == checkpoint["held_out_writer_ids"]
+    assert [writer["writer_id"]] == log["held_out_writer_ids"]
     assert results["config"]["inner_steps"] == 2
+    assert results["config"]["adaptation_optimizer"] == "adamw"
+    (meta_start, meta_shuffle), (random_start, random_shuffle) = tuning_starts
+    torch.testing.assert_close(meta_start, trained["prompt"])
+    torch.testing.assert_close(random_start, initial["prompt"])
+    assert torch.equal(meta_shuffle, random_shuffle)
     assert len(writer["support"]) == 1 and len(writer["test"]) == 2
     assert writer["support"][0]["image"] not in {row["image"] for row in writer["test"]}
     for condition in meta_learning.CONDITIONS:
         assert len(writer[condition]["predictions"]) == 2
+        assert writer[condition]["references"] == writer["initial_prompt"]["references"]
+    expected = initial if freeze_backbone else trained
     for name, value in base_checkpoints[-1].backbone.state_dict().items():
-        torch.testing.assert_close(value, trained[f"backbone.{name}"])
+        torch.testing.assert_close(value, expected[f"backbone.{name}"])
 
 
 def test_meta_support_adaptation_preserves_shared_parameters(processor):
