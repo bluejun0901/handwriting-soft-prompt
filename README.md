@@ -40,9 +40,12 @@ manifest는 손글씨 이미지 한 장당 객체 하나를 담는 JSONL 또는 
 ```bash
 source .venv/bin/activate
 uv run python main.py --manifest data/lines.jsonl --writer-id 000 \
-  --support-size 5 --min-query-size 2 --prompt-length 16 --epochs 20 --lr 0.001 \
-  --batch-size 2 --seed 42 --output runs/000
+  --min-query-size 2 --output runs/000
 ```
+
+기본 학습 설정은 support 5줄, 프롬프트 길이 16, 40 epoch, 학습률 0.003입니다.
+이 조합은 IAM 스윕의 18개 조합 중 전체 CER과 WER이 가장 낮았습니다
+(CER 2.506%, WER 6.683%).
 
 기본 모델(프롬프트 없음), 초기 무작위 프롬프트, 최적화된 프롬프트를 같은 query 이미지와 생성 설정으로 평가합니다.
 프롬프트를 붙이기 전 인코더 출력은 `runs/encoder-cache/`에 저장합니다.
@@ -91,8 +94,9 @@ uv run python -m htr.all_writers --manifest data/lines.jsonl \
 저자별 결과와 프롬프트는 `runs/all-writers/<writer_id>/`에 저장됩니다.
 `summary.json`에는 전체, 기본 분할, 조정 분할의 corpus CER/WER와 저자별
 CER/WER의 평균이 기록됩니다. `writer_metrics.csv`에는 저자별 점수가 들어 있습니다.
-설정과 저자별 분할이 같으면 기존 완료 결과를 재사용합니다. 정답에서 `<s>`를 제거한
-방식으로 다시 학습하려면 전체 저자 실험과 스윕 모두 새 `--output` 경로를 지정하세요.
+설정과 저자별 분할이 같으면 기존 완료 결과를 재사용합니다. 다른 설정으로 전체 저자
+실험을 다시 실행하려면 새 `--output` 경로를 지정하세요. 정답에서 `<s>`를 제거한
+방식으로 다시 학습할 때는 전체 저자 실험과 스윕 모두 새 `--output` 경로를 지정하세요.
 여러 GPU에서 실행할 때는 각 프로세스에 같은 `--shards N`과 서로 다른
 `--shard INDEX`(0부터 시작)를
 지정하고, 모두 끝나면 같은 실험 설정으로 `--summary-only`를 실행하세요.
@@ -106,12 +110,11 @@ source .venv/bin/activate
 uv run python scritps/sweep.py
 ```
 
-현재 기본값은 support size 5, 학습 배치 크기 2, 평가 배치 크기 8, 학습률 0.0003·0.001·0.003,
-프롬프트 길이 8·16, epoch 5·20·40이며, 총 18개 조합을 실행합니다.
-프롬프트 길이를 16으로 고정하고 학습률과 epoch만 바꾸는 6개 조합은 아래처럼 실행합니다.
+옵션을 생략하면 기본 학습 설정으로 한 조합을 실행합니다. 기존 18개 조합을
+비교하려면 학습률, 프롬프트 길이, epoch에 각각 여러 값을 지정합니다.
 
 ```bash
-uv run python scritps/sweep.py --prompt-length 16 --epochs 5 20
+uv run python scritps/sweep.py --lr 0.0003 0.001 0.003 --prompt-length 8 16 --epochs 5 20 40
 ```
 
 여러 GPU를 사용하려면 명령에 `--gpus 0 1`처럼 사용할 GPU ID를 추가합니다.
