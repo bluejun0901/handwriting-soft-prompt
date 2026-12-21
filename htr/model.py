@@ -6,6 +6,12 @@ from torch.nn import functional as F
 from transformers.modeling_outputs import BaseModelOutput, Seq2SeqLMOutput
 
 
+def encode_images(encoder, pixels):
+    track_grad = torch.is_grad_enabled() and any(p.requires_grad for p in encoder.parameters())
+    with torch.set_grad_enabled(track_grad):
+        return encoder(pixel_values=pixels, return_dict=True).last_hidden_state
+
+
 class WriterPrompt(nn.Module):
     """Prefix in encoder hidden space, before any encoder-to-decoder projection."""
 
@@ -24,10 +30,7 @@ class WriterPrompt(nn.Module):
         return self
 
     def encode_images(self, pixels):
-        encoder = self.backbone.encoder
-        track_grad = torch.is_grad_enabled() and any(p.requires_grad for p in encoder.parameters())
-        with torch.set_grad_enabled(track_grad):
-            return encoder(pixel_values=pixels, return_dict=True).last_hidden_state
+        return encode_images(self.backbone.encoder, pixels)
 
     def encode(self, pixels, use_prompt=True, *, encoder_hidden=None):
         hidden = self.encode_images(pixels) if encoder_hidden is None else encoder_hidden

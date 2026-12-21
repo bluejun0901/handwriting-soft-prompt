@@ -48,8 +48,11 @@ uv run python main.py --manifest data/lines.jsonl --writer-id 000 \
 프롬프트를 붙이기 전 인코더 출력은 `runs/encoder-cache/`에 저장합니다.
 이미지의 절대 경로, 인코더 가중치와 버퍼, 전처리 설정이 같으면 학습 epoch, 평가, 재실행에서
 출력을 재사용합니다. 같은 경로의 이미지 파일 내용은 그대로라고 가정합니다.
-실험 도중 인코더 상태가 바뀌면 남은 단계에서는 직접 인코딩합니다.
-인코더가 학습 가능한 상태에서도 직접 인코딩합니다.
+`--use-cache`가 기본값이며, 프로세스마다 고정된 인코더의 최초 사용 시 가중치 해시를 계산합니다.
+실험 도중 PyTorch가 추적하는 인코더 상태나 연산 설정이 바뀌면 직접 인코딩합니다.
+`--no-use-cache`를 지정하면 인코더 출력을 매번 계산합니다.
+`--batch-size`는 학습 배치 크기이고, `--eval-batch-size`는 query 평가 배치 크기입니다.
+기본값은 각각 2와 8입니다.
 results.json에 설정, `support`와 `test`(query) 목록, epoch별 loss, 정답·예측,
 corpus CER/WER를 기록합니다. 점수는 비율이며 낮을수록 좋습니다.
 대소문자/구두점을 유지하고 jiwer 기본 공백 처리를 사용합니다.
@@ -103,7 +106,7 @@ source .venv/bin/activate
 uv run python scritps/sweep.py
 ```
 
-현재 기본값은 support size 5, 배치 크기 2, 학습률 0.0003·0.001·0.003,
+현재 기본값은 support size 5, 학습 배치 크기 2, 평가 배치 크기 8, 학습률 0.0003·0.001·0.003,
 프롬프트 길이 8·16, epoch 5·20·40이며, 총 18개 조합을 실행합니다.
 프롬프트 길이를 16으로 고정하고 학습률과 epoch만 바꾸는 6개 조합은 아래처럼 실행합니다.
 
@@ -112,7 +115,11 @@ uv run python scritps/sweep.py --prompt-length 16 --epochs 5 20
 ```
 
 여러 GPU를 사용하려면 명령에 `--gpus 0 1`처럼 사용할 GPU ID를 추가합니다.
-각 조합의 저자를 GPU에 나누어 실행한 뒤 결과를 자동으로 집계합니다.
+각 조합에서 query가 많은 저자부터 배정하며, 현재 배정된 query 수가 가장 적은 GPU에
+다음 저자를 추가합니다. GPU별 프로세스는 sweep 내내 모델과 인코더 해시를 재사용합니다.
+동일한 저자의 query 목록을 사용하는 조합들은 `base` 예측을 공유합니다.
+`untrained_prompt` 예측도 query 목록과 프롬프트 길이가 같으면 공유합니다.
+각 조합의 `optimized_prompt`는 학습 후 평가합니다.
 `--manifest`와 `--output`으로 입력과 저장 경로를 지정할 수 있으며, 기본값은
 각각 `data/lines.jsonl`과 `runs/sweep`입니다.
 

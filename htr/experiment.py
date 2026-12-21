@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -7,9 +8,12 @@ import torch
 from torch.utils.data import DataLoader
 from transformers import TrOCRProcessor, ViTModel, VisionEncoderDecoderModel, set_seed
 
-from .data import Collator, read_split
+from .data import Collator, Lines, read_split
 from .encoder_cache import EncoderCache
 from .model import WriterPrompt
+
+
+DEFAULT_EVAL_BATCH_SIZE = 8
 
 
 def _encoder_inputs(batch, device, cache):
@@ -67,14 +71,18 @@ def add_experiment_arguments(parser):
     parser.add_argument("--min-query-size", type=int, default=1,
                         help="Minimum number of query rows after sampling support (default: 1)")
     for name, default in [("prompt-length", 16), ("epochs", 20),
-                          ("batch-size", 2), ("seed", 42), ("max-length", 128), ("beams", 1)]:
+                          ("batch-size", 2), ("eval-batch-size", DEFAULT_EVAL_BATCH_SIZE),
+                          ("seed", 42), ("max-length", 128), ("beams", 1)]:
         parser.add_argument("--" + name, type=int, default=default)
+    parser.add_argument("--use-cache", action=argparse.BooleanOptionalAction, default=True,
+                        help="Reuse frozen encoder outputs (default: enabled)")
     parser.add_argument("--lr", type=float, default=0.001)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
 
 
 def validate_settings(parser, args):
-    if min(args.epochs, args.batch_size, args.max_length, args.beams) < 1 or args.lr <= 0:
+    sizes = (args.epochs, args.batch_size, args.eval_batch_size, args.max_length, args.beams)
+    if min(sizes) < 1 or args.lr <= 0:
         parser.error("Training and generation settings must be positive")
 
 
@@ -90,26 +98,53 @@ def load_backbone(args):
     return processor, backbone.to(args.device)
 
 
-def run_writer(args, support, query, processor, backbone):
+def run_writer(args, support, query, processor, backbone, *, cache=None, shared_evaluations=None):
     model = WriterPrompt(backbone, args.prompt_length, args.model_id).to(args.device)
-    cache = EncoderCache(model, processor.image_processor, args.device, "runs/encoder-cache")
     collate = Collator(processor, args.max_length)
-    train_loader = DataLoader(support, batch_size=args.batch_size, shuffle=True, collate_fn=collate.paths)
-    query_loader = DataLoader(query, batch_size=args.batch_size, collate_fn=collate.paths)
+    if args.use_cache:
+        if cache is None:
+            cache = EncoderCache(backbone.encoder, processor.image_processor, args.device,
+                                 "runs/encoder-cache", verify_once=True)
+        train_data, query_data, collate_fn = support, query, collate.paths
+    else:
+        cache = None
+        train_data, query_data, collate_fn = Lines(support), Lines(query), collate
+    train_loader = DataLoader(train_data, batch_size=args.batch_size, shuffle=True, collate_fn=collate_fn)
+    query_loader = DataLoader(query_data, batch_size=args.eval_batch_size, collate_fn=collate_fn)
 
     def score(enabled):
         return evaluate(model, query_loader, processor, args.device, enabled, args.max_length,
                         args.beams, cache=cache)
 
-    # Setup
+    if shared_evaluations is not None:
+        query_json = json.dumps([args.writer_id, query], sort_keys=True)
+        query_key = hashlib.sha256(query_json.encode()).hexdigest()
+
+    def shared_score(enabled):
+        if shared_evaluations is None:
+            return score(enabled)
+        condition = f"untrained-{args.prompt_length}" if enabled else "base"
+        path = shared_evaluations / f"{condition}-{query_key}.json"
+        try:
+            saved = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            result = score(enabled)
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            temporary.replace(path)
+            return result
+        # A DataLoader iterator draws a CPU seed even for deterministic evaluation.
+        # Advance it on a hit so training sees the same shuffle as on a miss.
+        iter(query_loader)
+        return json.loads(saved)
+
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     results = {"config": vars(args), "support": support, "test": query}
 
-    # Get results
-    results["base"] = score(False)
+    results["base"] = shared_score(False)
 
-    results["untrained_prompt"] = score(True)
+    results["untrained_prompt"] = shared_score(True)
     model.save_prompt(output / "initial_prompt.pt", args.writer_id)
 
     if args.load_prompt:
@@ -118,6 +153,8 @@ def run_writer(args, support, query, processor, backbone):
         results["losses"] = train(model, train_loader, args.device, args.epochs, args.lr, cache=cache)
     model.save_prompt(output / "prompt.pt", args.writer_id)
     results["optimized_prompt"] = score(True)
+    if cache is not None:
+        cache.outputs.clear()
 
     temporary = output / "results.json.tmp"
     temporary.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")

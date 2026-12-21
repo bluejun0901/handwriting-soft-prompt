@@ -15,6 +15,8 @@ from transformers import (
     VisionEncoderDecoderModel,
 )
 
+from htr import experiment
+from htr.all_writers import balance_shards
 from htr.data import Collator, read_split
 from htr.encoder_cache import EncoderCache
 from htr.experiment import run_writer
@@ -100,16 +102,17 @@ def test_collator_aligns_targets_with_trocr_generation(processor):
         collate([(image, "aba")])
 
 
-@pytest.mark.parametrize("raw_storage_edit", [False, True])
-def test_encoder_cache_invalidates_changed_weights(tmp_path, processor, raw_storage_edit):
+@pytest.mark.parametrize("raw_storage_edit,verify_once", [(False, False), (True, False), (False, True)])
+def test_encoder_cache_invalidates_changed_weights(tmp_path, processor, raw_storage_edit, verify_once):
     images = [tmp_path / f"{index}.png" for index in range(2)]
     for path, color in zip(images, ("black", "red"), strict=True):
         Image.new("RGB", (16, 16), color).save(path)
 
     model = tiny()
-    cache = EncoderCache(model, processor.image_processor, "cpu", tmp_path / "cache")
-    batches = []
     encoder = model.backbone.encoder
+    cache = EncoderCache(encoder, processor.image_processor, "cpu", tmp_path / "cache",
+                         verify_once=verify_once)
+    batches = []
     encoder.register_forward_hook(lambda _, __, output: batches.append(len(output.last_hidden_state)))
 
     first = cache.encode(images[:1])
@@ -144,7 +147,7 @@ def test_encoder_cache_bypasses_trainable_encoder(tmp_path, processor):
     model = tiny()
     model.backbone.encoder.embeddings.cls_token.requires_grad_(True)
     directory = tmp_path / "cache"
-    cache = EncoderCache(model, processor.image_processor, "cpu", directory)
+    cache = EncoderCache(model.backbone.encoder, processor.image_processor, "cpu", directory)
     assert cache.encode([path]).requires_grad
     assert not directory.exists()
 
@@ -158,21 +161,81 @@ def test_writer_run_reuses_encoder_outputs(tmp_path, processor, monkeypatch):
         rows.append({"image": str(path), "text": "a"})
 
     args = Namespace(prompt_length=3, model_id="tiny", device="cpu", batch_size=2,
+                     eval_batch_size=8, use_cache=True,
                      max_length=3, beams=1, output="runs/first", writer_id="test",
                      load_prompt=None, epochs=2, lr=0.01)
     backbone = tiny().backbone
+    cache = EncoderCache(backbone.encoder, processor.image_processor, "cpu",
+                         tmp_path / "cache", verify_once=True)
+    fingerprint = cache._fingerprint
+    fingerprints = []
+
+    def record_fingerprint(*args):
+        fingerprints.append(fingerprint(*args))
+        return fingerprints[-1]
+
+    monkeypatch.setattr(cache, "_fingerprint", record_fingerprint)
     batches = []
     backbone.encoder.register_forward_hook(
         lambda _, __, output: batches.append(len(output.last_hidden_state))
     )
-    first = run_writer(args, rows[:2], rows[2:], processor, backbone)
+    first = run_writer(args, rows[:2], rows[2:], processor, backbone, cache=cache)
     assert len(first["losses"]) == 2
     assert batches == [1, 2]
 
     args.output = "runs/second"
     args.batch_size = 1
-    run_writer(args, rows[1:], rows[:1], processor, backbone)
+    run_writer(args, rows[1:], rows[:1], processor, backbone, cache=cache)
     assert batches == [1, 2]
+    assert len(fingerprints) == 1
+
+    args.output = "runs/third"
+    args.use_cache = False
+    run_writer(args, rows[:2], rows[2:], processor, backbone, cache=cache)
+    assert batches == [1] + [2] + [1] * 7
+    assert len(fingerprints) == 1
+
+
+def test_shared_sweep_evaluations_follow_query_and_prompt_length(tmp_path, processor, monkeypatch):
+    evaluations = []
+    training_rng = []
+
+    def evaluate(model, loader, processor, device, use_prompt, max_length, beams, *, cache):
+        assert loader.batch_size == 8
+        iter(loader)
+        evaluations.append(len(model.prompt) if use_prompt else None)
+        texts = [row["text"] for row in loader.dataset.rows]
+        return {"references": texts, "predictions": texts, "cer": 0, "wer": 0}
+
+    def train(model, loader, device, epochs, lr, *, cache):
+        assert loader.batch_size == 2
+        training_rng.append(torch.get_rng_state())
+        return [0.0]
+
+    monkeypatch.setattr(experiment, "evaluate", evaluate)
+    monkeypatch.setattr(experiment, "train", train)
+    backbone = tiny().backbone
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    args = Namespace(model_id="tiny", device="cpu", batch_size=2, eval_batch_size=8, use_cache=False,
+                     max_length=3, beams=1, writer_id="test", load_prompt=None, epochs=1, lr=0.01)
+    row = {"image": "unused.png", "text": "a"}
+    for index, (length, text) in enumerate([(3, "a"), (3, "a"), (4, "a"), (3, "b")]):
+        torch.manual_seed(42)
+        args.output = str(tmp_path / str(index))
+        args.prompt_length = length
+        result = run_writer(args, [row], [{**row, "text": text}], processor, backbone,
+                            shared_evaluations=shared)
+        assert result["base"]["predictions"] == result["untrained_prompt"]["predictions"] == [text]
+    assert evaluations == [None, 3, 3, 3, 4, 4, None, 3, 3]
+    assert torch.equal(training_rng[0], training_rng[1])
+
+
+def test_balanced_writer_shards_cover_all_jobs():
+    jobs = [(index, [], list(range(count))) for index, count in enumerate([9, 1, 8, 2, 7, 3])]
+    shards = balance_shards(jobs, 2)
+    assert sorted(job for shard in shards for job in shard) == jobs
+    assert [sum(len(query) for _, _, query in shard) for shard in shards] == [15, 15]
 
 
 @pytest.mark.parametrize("json_array", [False, True])

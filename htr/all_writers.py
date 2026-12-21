@@ -2,7 +2,9 @@
 import argparse
 import csv
 import json
+import sys
 from collections import defaultdict
+from contextlib import redirect_stdout
 from pathlib import Path
 from statistics import mean
 
@@ -11,6 +13,7 @@ import torch
 from transformers import set_seed
 
 from .data import read_manifest, split_rows
+from .encoder_cache import EncoderCache
 from .experiment import add_experiment_arguments, load_backbone, run_writer, validate_settings
 
 CONDITIONS = ("base", "untrained_prompt", "optimized_prompt")
@@ -50,6 +53,19 @@ def writer_jobs(args):
             "load_prompt": None,
         })
         yield config, support, query
+
+
+def balance_shards(jobs, shard_count):
+    if shard_count == 1:
+        return [jobs]
+    shards = [[] for _ in range(shard_count)]
+    loads = [0] * shard_count
+    for job in sorted(jobs, key=lambda job: len(job[2]), reverse=True):
+        _, _, query = job
+        shard = min(range(shard_count), key=loads.__getitem__)
+        shards[shard].append(job)
+        loads[shard] += len(query)
+    return shards
 
 
 def read_completed(config, support, query):
@@ -130,6 +146,56 @@ def summarize(args, jobs):
     print(json.dumps(summary, indent=2), flush=True)
 
 
+def run_jobs(args, jobs, resources=None, *, shared_evaluations=None):
+    assigned = balance_shards(jobs, args.shards)[args.shard]
+    pending = [job for job in assigned if read_completed(*job) is None]
+    if not pending:
+        return resources
+
+    if resources is None:
+        set_seed(args.seed)
+        processor, backbone = load_backbone(args)
+        cache = None
+        if args.use_cache:
+            cache = EncoderCache(backbone.encoder, processor.image_processor, args.device,
+                                 "runs/encoder-cache", verify_once=True)
+        resources = processor, backbone, torch.get_rng_state(), cache
+
+    processor, backbone, initial_rng, cache = resources
+    for index, (config, support, query) in enumerate(pending, start=1):
+        set_seed(args.seed)
+        torch.set_rng_state(initial_rng)
+        run_writer(config, support, query, processor, backbone, cache=cache,
+                   shared_evaluations=shared_evaluations)
+        print(f"[{index}/{len(pending)}] Writer {config.writer_id} complete", flush=True)
+    return resources
+
+
+def validated_jobs(parser, args):
+    validate_settings(parser, args)
+    if not 0 <= args.shard < args.shards or min(args.shots, args.min_query_size) < 1:
+        parser.error("Use positive split sizes and a shard index in [0, shards)")
+    jobs = list(writer_jobs(args))
+    if not jobs:
+        parser.error("The manifest has no writers")
+    return jobs
+
+
+def sweep_worker(parser, args, shared_evaluations):
+    response_stream = sys.stdout
+    resources = None
+    with redirect_stdout(sys.stderr):
+        for line in sys.stdin:
+            settings = json.loads(line)
+            run_args = argparse.Namespace(**{**vars(args), **settings})
+            jobs = validated_jobs(parser, run_args)
+            if run_args.summary_only:
+                summarize(run_args, jobs)
+            else:
+                resources = run_jobs(run_args, jobs, resources, shared_evaluations=shared_evaluations)
+            print("done", file=response_stream, flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", default="data/lines.jsonl")
@@ -137,27 +203,19 @@ def main():
     parser.add_argument("--shards", type=int, default=1)
     parser.add_argument("--shard", type=int, default=0)
     parser.add_argument("--summary-only", action="store_true")
+    parser.add_argument("--sweep-evaluations", type=Path, help=argparse.SUPPRESS)
     add_experiment_arguments(parser)
     parser.set_defaults(min_query_size=2)
     args = parser.parse_args()
-    validate_settings(parser, args)
-    if not 0 <= args.shard < args.shards or min(args.shots, args.min_query_size) < 1:
-        parser.error("Use positive split sizes and a shard index in [0, shards)")
-    jobs = list(writer_jobs(args))
-    if not jobs:
-        parser.error("The manifest has no writers")
+    shared_evaluations = args.sweep_evaluations
+    del args.sweep_evaluations
+    if shared_evaluations is not None:
+        sweep_worker(parser, args, shared_evaluations)
+        return
 
+    jobs = validated_jobs(parser, args)
     if not args.summary_only:
-        pending = [job for job in jobs[args.shard::args.shards] if read_completed(*job) is None]
-        if pending:
-            set_seed(args.seed)
-            processor, backbone = load_backbone(args)
-            initial_rng = torch.get_rng_state()
-            for index, (config, support, query) in enumerate(pending, start=1):
-                set_seed(args.seed)
-                torch.set_rng_state(initial_rng)
-                run_writer(config, support, query, processor, backbone)
-                print(f"[{index}/{len(pending)}] Writer {config.writer_id} complete", flush=True)
+        run_jobs(args, jobs)
 
     if args.summary_only or args.shards == 1:
         summarize(args, jobs)
