@@ -6,6 +6,9 @@ from torch.nn import functional as F
 from transformers.modeling_outputs import BaseModelOutput, Seq2SeqLMOutput
 
 
+DEFAULT_MODEL_ID = "microsoft/trocr-base-handwritten"
+
+
 def encode_images(encoder, pixels):
     track_grad = torch.is_grad_enabled() and any(p.requires_grad for p in encoder.parameters())
     with torch.set_grad_enabled(track_grad):
@@ -15,34 +18,39 @@ def encode_images(encoder, pixels):
 class WriterPrompt(nn.Module):
     """Prefix in encoder hidden space, before any encoder-to-decoder projection."""
 
-    def __init__(self, backbone, length=16, model_id="microsoft/trocr-base-handwritten"):
+    def __init__(self, backbone, length=16, model_id=DEFAULT_MODEL_ID, *, freeze_backbone=True):
         super().__init__()
         if length < 1:
             raise ValueError("Prompt length must be positive")
-        self.backbone = backbone.requires_grad_(False).eval()
+        self.backbone = backbone.requires_grad_(not freeze_backbone)
+        self.freeze_backbone = freeze_backbone
+        if freeze_backbone:
+            self.backbone.eval()
         self.model_id = model_id
         self.prompt = nn.Parameter(torch.empty(length, backbone.encoder.config.hidden_size))
         nn.init.normal_(self.prompt, std=0.02)
 
     def train(self, mode=True):
         super().train(mode)
-        self.backbone.eval()  # Frozen dropout must stay deterministic.
+        if self.freeze_backbone:
+            self.backbone.eval()  # Frozen dropout must stay deterministic.
         return self
 
     def encode_images(self, pixels):
         return encode_images(self.backbone.encoder, pixels)
 
-    def encode(self, pixels, use_prompt=True, *, encoder_hidden=None):
+    def encode(self, pixels, use_prompt=True, *, encoder_hidden=None, prompt=None):
         hidden = self.encode_images(pixels) if encoder_hidden is None else encoder_hidden
         if use_prompt:
-            prefix = self.prompt.to(hidden.dtype).unsqueeze(0).expand(hidden.size(0), -1, -1)
+            prompt = self.prompt if prompt is None else prompt
+            prefix = prompt.to(hidden.dtype).unsqueeze(0).expand(hidden.size(0), -1, -1)
             hidden = torch.cat((prefix, hidden), dim=1)
         return BaseModelOutput(last_hidden_state=hidden)
 
-    def forward(self, pixels, labels, *, encoder_hidden=None):
+    def forward(self, pixels, labels, *, encoder_hidden=None, prompt=None):
         decoder_inputs = self.backbone.prepare_decoder_input_ids_from_labels(labels)
         outputs = self.backbone(
-            encoder_outputs=self.encode(pixels, encoder_hidden=encoder_hidden),
+            encoder_outputs=self.encode(pixels, encoder_hidden=encoder_hidden, prompt=prompt),
             decoder_input_ids=decoder_inputs,
             use_cache=False,
             return_dict=True,
@@ -54,8 +62,8 @@ class WriterPrompt(nn.Module):
         return Seq2SeqLMOutput(loss=loss, **outputs)
 
     @torch.no_grad()
-    def generate(self, pixels, use_prompt=True, *, encoder_hidden=None, **kwargs):
-        outputs = self.encode(pixels, use_prompt, encoder_hidden=encoder_hidden)
+    def generate(self, pixels, use_prompt=True, *, encoder_hidden=None, prompt=None, **kwargs):
+        outputs = self.encode(pixels, use_prompt, encoder_hidden=encoder_hidden, prompt=prompt)
         return self.backbone.generate(encoder_outputs=outputs, **kwargs)
 
     def save_prompt(self, path, writer_id):

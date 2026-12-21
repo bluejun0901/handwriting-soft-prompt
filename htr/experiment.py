@@ -10,7 +10,7 @@ from transformers import TrOCRProcessor, ViTModel, VisionEncoderDecoderModel, se
 
 from .data import Collator, Lines, read_split
 from .encoder_cache import EncoderCache
-from .model import WriterPrompt
+from .model import DEFAULT_MODEL_ID, WriterPrompt
 
 
 DEFAULT_EVAL_BATCH_SIZE = 8
@@ -49,7 +49,8 @@ def train(model, loader, device, epochs, lr, *, cache=None):
 
 
 @torch.no_grad()
-def evaluate(model, loader, processor, device, use_prompt, max_length, beams, *, cache=None):
+def evaluate(model, loader, processor, device, use_prompt, max_length, beams, *, cache=None,
+             prompt=None):
     model.eval()
     if cache is not None:
         cache.refresh()
@@ -57,7 +58,7 @@ def evaluate(model, loader, processor, device, use_prompt, max_length, beams, *,
     for batch, _, texts in loader:
         pixels, encoder_kwargs = _encoder_inputs(batch, device, cache)
         ids = model.generate(pixels, use_prompt=use_prompt, max_new_tokens=max_length,
-                             num_beams=beams, do_sample=False, **encoder_kwargs)
+                             num_beams=beams, do_sample=False, prompt=prompt, **encoder_kwargs)
         predictions.extend(processor.batch_decode(ids, skip_special_tokens=True))
         references.extend(texts)
     return {"cer": jiwer.cer(references, predictions), "wer": jiwer.wer(references, predictions),
@@ -65,7 +66,7 @@ def evaluate(model, loader, processor, device, use_prompt, max_length, beams, *,
 
 
 def add_experiment_arguments(parser):
-    parser.add_argument("--model-id", default="microsoft/trocr-base-handwritten")
+    parser.add_argument("--model-id", default=DEFAULT_MODEL_ID)
     parser.add_argument("--support-size", "--shots", dest="shots", type=int, default=5,
                         help="Number of support rows to sample (default: 5)")
     parser.add_argument("--min-query-size", type=int, default=1,

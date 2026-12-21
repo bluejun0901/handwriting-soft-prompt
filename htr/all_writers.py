@@ -95,9 +95,9 @@ def without_inferred_form_ids(saved_rows, current_rows):
             for saved, current in zip(saved_rows, current_rows)]
 
 
-def aggregate(results):
+def aggregate(results, *, conditions=CONDITIONS):
     metrics = {}
-    for condition in CONDITIONS:
+    for condition in conditions:
         scores = [result[condition] for result in results]
         references = [text for score in scores for text in score["references"]]
         predictions = [text for score in scores for text in score["predictions"]]

@@ -25,6 +25,20 @@ def read_split(manifest, writer_id, shots, seed, min_query_size=1):
 def split_rows(rows, manifest, writer_id, shots, seed, min_query_size):
     if shots < 1 or min_query_size < 1:
         raise ValueError("Support size and minimum query size must be positive")
+    selected = normalize_rows(rows, manifest)
+    if len(selected) < shots + min_query_size:
+        raise ValueError(
+            f"Writer {writer_id!r} has {len(selected)} rows, but needs at least "
+            f"{shots + min_query_size} ({shots} support + {min_query_size} query)"
+        )
+    support_indices = random.Random(seed).sample(range(len(selected)), shots)
+    support = [selected[index] for index in support_indices]
+    sampled = set(support_indices)
+    query = [row for index, row in enumerate(selected) if index not in sampled]
+    return support, query
+
+
+def normalize_rows(rows, manifest):
     manifest = Path(manifest).resolve()
     selected, seen = [], set()
     for row in rows:
@@ -40,16 +54,7 @@ def split_rows(rows, manifest, writer_id, shots, seed, min_query_size):
         if not isinstance(row["text"], str):
             raise ValueError("Expected text string")
         selected.append(row)
-    if len(selected) < shots + min_query_size:
-        raise ValueError(
-            f"Writer {writer_id!r} has {len(selected)} rows, but needs at least "
-            f"{shots + min_query_size} ({shots} support + {min_query_size} query)"
-        )
-    support_indices = random.Random(seed).sample(range(len(selected)), shots)
-    support = [selected[index] for index in support_indices]
-    sampled = set(support_indices)
-    query = [row for index, row in enumerate(selected) if index not in sampled]
-    return support, query
+    return selected
 
 
 def load_image(path):

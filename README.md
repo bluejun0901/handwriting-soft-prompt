@@ -130,11 +130,51 @@ uv run python scritps/sweep.py --lr 0.0003 0.001 0.003 --prompt-length 8 16 --ep
 `runs/sweep/`의 각 조합 폴더에 저장됩니다. 비교용 `runs/sweep/sweep_metrics.csv`에는
 완료된 조합의 설정과 세 조건의 CER·WER가 기록됩니다.
 
+### 저자 단위 메타러닝
+
+메타 학습은 저자마다 하나의 태스크를 만드는 First-Order MAML 방식입니다.
+각 에피소드에서 서로 겹치지 않는 support와 query를 뽑습니다.
+support에 대해 SGD를 적용해 해당 저자의 임시 프롬프트를 만든 다음, 그 프롬프트로
+계산한 query loss로 **TrOCR 인코더·디코더 전체와 공유 초기 프롬프트**를 AdamW로
+갱신합니다. AdamW 업데이트 전에 전체 그래디언트 노름을 1로 제한합니다.
+[First-Order MAML 참고 논문](https://arxiv.org/abs/1803.02999)
+
+```bash
+source .venv/bin/activate
+uv run python -m htr.meta_learning train --manifest data/lines.jsonl \
+  --output runs/meta-learning --support-size 5 --query-size 5 \
+  --meta-epochs 3 --meta-batch-size 2 --inner-steps 5 --inner-lr 0.05 \
+  --backbone-lr 1e-5 --prompt-lr 0.003
+```
+
+같은 manifest와 `--seed`로 `--eval-fraction`(기본 0.2)만큼의 저자를 평가용으로
+분리합니다. 메타 학습은 epoch마다 각 학습 저자의 support와 query를 다시 뽑으며,
+`--meta-batch-size`명의 query loss를 평균 내어 한 번 갱신합니다. `--batch-size`는
+한 번에 모델에 넣는 이미지 수입니다. 정해진 수의 에피소드용 행이 부족한 저자는
+학습에서 제외합니다. `meta_init.pt`에 모델 전체 가중치, 초기 프롬프트, 저자 분할,
+실험 설정과 epoch별 query loss를 저장합니다. 설정을 바꿔 다시 학습할 때는 새 출력
+경로를 사용하세요.
+
+```bash
+uv run python -m htr.meta_learning evaluate \
+  --checkpoint runs/meta-learning/meta_init.pt --output runs/meta-eval
+```
+
+평가는 체크포인트에 기록된 평가 저자만 대상으로 합니다. 저자마다 모델 가중치를
+고정한 채 support로 프롬프트를 적응시키고, 같은 query에서 `initial_prompt`와
+`adapted_prompt`의 CER·WER를 비교합니다. 평가 query는 support를 제외한 모든
+행입니다. `results.json`에 저자별 support/query, 정답, 예측, CER·WER와
+corpus/저자 평균 점수를 저장합니다. 평가에는 저장된 manifest와 적응 설정을
+기본으로 사용합니다. `evaluate`에서도 `--support-size`, `--inner-steps`, `--inner-lr`,
+`--seed`를 지정할 수 있어 같은 평가 저자에서 다른 적응 조건을 비교할 수 있습니다.
+체크포인트를 불러올 때는 학습에 사용한 `--model-id`의 모델 설정과 프로세서가 필요합니다.
+
 ## 구조 및 검증 범위
 
 - htr/model.py: prefix 결합, freeze, 생성, 필자별 저장/복원
 - htr/data.py: manifest 로드, 실행 시 support/query 분할, 이미지 로드, padding label의 -100 마스킹
 - htr/experiment.py: 최적화, CER/WER, CLI 실험 기록
+- `htr/meta_learning.py`에서 저자 단위 메타 학습, 초기화 체크포인트 저장, hold-out 평가를 실행합니다.
 - tests/test_core.py: 작은 무작위 ViT + TrOCR로 실제 forward/backward/generate,
   프롬프트 변경, 원본 가중치 불변, 저장 복원, 분리 검증
 

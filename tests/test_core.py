@@ -15,7 +15,7 @@ from transformers import (
     VisionEncoderDecoderModel,
 )
 
-from htr import experiment
+from htr import experiment, meta_learning
 from htr.all_writers import balance_shards
 from htr.data import Collator, read_split
 from htr.encoder_cache import EncoderCache
@@ -236,6 +236,69 @@ def test_balanced_writer_shards_cover_all_jobs():
     shards = balance_shards(jobs, 2)
     assert sorted(job for shard in shards for job in shard) == jobs
     assert [sum(len(query) for _, _, query in shard) for shard in shards] == [15, 15]
+
+
+def test_meta_learning_trains_and_reloads_backbone_and_prompt(tmp_path, processor, monkeypatch):
+    manifest = tmp_path / "lines.json"
+    rows = []
+    for writer, color in (("alice", "black"), ("bob", "red"), ("carol", "blue")):
+        for index, text in enumerate(("a", "b", "ab")):
+            image = f"{writer}-{index}.png"
+            Image.new("RGB", (16, 16), color).save(tmp_path / image)
+            rows.append({"writer_id": writer, "image": image, "text": text})
+    manifest.write_text(json.dumps(rows))
+
+    base_checkpoints = []
+
+    def load_tiny(_):
+        model = tiny()
+        base_checkpoints.append(model)
+        return processor, model.backbone
+
+    monkeypatch.setattr(meta_learning, "load_backbone", load_tiny)
+    out = tmp_path / "train"
+    meta_learning.main(["train", "--manifest", str(manifest), "--output", str(out),
+                        "--model-id", "tiny", "--device", "cpu", "--meta-epochs", "1",
+                        "--prompt-length", "3", "--inner-steps", "2", "--shots", "1",
+                        "--query-size", "2", "--batch-size", "1", "--max-length", "3"])
+    path = out / "meta_init.pt"
+    checkpoint = torch.load(path, weights_only=True)
+    initial = tiny().state_dict()
+    trained = checkpoint["model_state_dict"]
+    assert len(checkpoint["query_losses"]) == 1
+    assert len(checkpoint["held_out_writer_ids"]) == 1
+    assert set(checkpoint["training_writer_ids"]).isdisjoint(checkpoint["held_out_writer_ids"])
+    assert not torch.equal(initial["prompt"], trained["prompt"])
+    for prefix in ("backbone.encoder.", "backbone.decoder."):
+        assert any(not torch.equal(initial[name], trained[name]) for name in initial if name.startswith(prefix))
+
+    score = tmp_path / "score"
+    meta_learning.main(["evaluate", "--checkpoint", str(path), "--output", str(score),
+                        "--device", "cpu"])
+    results = json.loads((score / "results.json").read_text())
+    [writer] = results["writers"]
+    assert [writer["writer_id"]] == checkpoint["held_out_writer_ids"]
+    assert results["config"]["inner_steps"] == 2
+    assert len(writer["support"]) == 1 and len(writer["test"]) == 2
+    assert writer["support"][0]["image"] not in {row["image"] for row in writer["test"]}
+    for condition in meta_learning.CONDITIONS:
+        assert len(writer[condition]["predictions"]) == 2
+    for name, value in base_checkpoints[-1].backbone.state_dict().items():
+        torch.testing.assert_close(value, trained[f"backbone.{name}"])
+
+
+def test_meta_support_adaptation_preserves_shared_parameters(processor):
+    model = tiny()
+    model.backbone.requires_grad_(True)
+    model.eval()
+    batch = Collator(processor, 3)([(Image.new("RGB", (16, 16)), "ab")])
+    before = {name: value.clone() for name, value in model.state_dict().items()}
+    adapted = meta_learning.adapt_prompt(model, [batch], Namespace(device="cpu", inner_steps=2,
+                                                                  inner_lr=0.05))
+    assert not torch.equal(before["prompt"], adapted)
+    assert all(parameter.grad is None for parameter in model.parameters())
+    for name, value in model.state_dict().items():
+        torch.testing.assert_close(value, before[name], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("json_array", [False, True])
