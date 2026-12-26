@@ -262,7 +262,7 @@ def test_meta_learning_trains_and_reloads_checkpoint(tmp_path, processor, monkey
     flags = ["--freeze-backbone"] if freeze_backbone else []
     meta_learning.main(["train", "--manifest", str(manifest), "--output", str(out),
                         "--model-id", "tiny", "--device", "cpu", "--meta-epochs", "1",
-                        "--prompt-length", "3", "--inner-steps", "2", "--shots", "1",
+                        "--prompt-length", "3", "--inner-steps", "2", "--inner-lr", "0.01", "--shots", "1",
                         "--query-size", "2", "--batch-size", "1", "--max-length", "3", *flags])
     path = out / "meta_init.pt"
     checkpoint = torch.load(path, weights_only=True)
@@ -272,6 +272,7 @@ def test_meta_learning_trains_and_reloads_checkpoint(tmp_path, processor, monkey
     assert checkpoint.keys() == {"model_state_dict"}
     assert len(log["query_losses"]) == 1
     assert log["config"]["freeze_backbone"] is freeze_backbone
+    assert log["config"]["adaptation_optimizer"] == "adamw"
     assert len(log["held_out_writer_ids"]) == 1
     assert set(log["training_writer_ids"]).isdisjoint(log["held_out_writer_ids"])
     assert not torch.equal(initial["prompt"], trained["prompt"])
@@ -288,19 +289,22 @@ def test_meta_learning_trains_and_reloads_checkpoint(tmp_path, processor, monkey
     if mode == "legacy":
         path = tmp_path / "legacy.pt"
         log["config"].pop("freeze_backbone")
+        log["config"].pop("adaptation_optimizer")
         torch.save({**log, **checkpoint}, path)
 
     score = tmp_path / "score"
     original_evaluate = meta_learning.evaluate_writers
     original_tune = meta_learning.tune_prompt
     tuning_starts = []
+    eval_flags = ["--epochs", "3", "--lr", "0.004"] if freeze_backbone else []
+    expected_tuning = {"joint": (2, 0.01), "frozen": (3, 0.004), "legacy": (40, 0.003)}[mode]
 
     def check_prompt(model, *args):
         torch.testing.assert_close(model.prompt, trained["prompt"])
         return original_evaluate(model, *args)
 
     def track_tuning(model, loader, device, epochs, lr, *, cache):
-        assert (epochs, lr) == (40, 0.003)
+        assert (epochs, lr) == expected_tuning
         tuning_starts.append((model.prompt.detach().clone(), loader.generator.get_state()))
         return original_tune(model, loader, device, epochs, lr, cache=cache)
 
@@ -308,7 +312,7 @@ def test_meta_learning_trains_and_reloads_checkpoint(tmp_path, processor, monkey
     monkeypatch.setattr(meta_learning, "evaluate_writers", check_prompt)
     monkeypatch.setattr(meta_learning, "tune_prompt", track_tuning)
     meta_learning.main(["evaluate", "--checkpoint", str(path), "--output", str(score),
-                        "--device", "cpu"])
+                        "--device", "cpu", *eval_flags])
     results = json.loads((score / "results.json").read_text())
     [writer] = results["writers"]
     assert [writer["writer_id"]] == log["held_out_writer_ids"]
@@ -328,16 +332,28 @@ def test_meta_learning_trains_and_reloads_checkpoint(tmp_path, processor, monkey
         torch.testing.assert_close(value, expected[f"backbone.{name}"])
 
 
-def test_meta_support_adaptation_preserves_shared_parameters(processor):
-    model = tiny()
-    model.backbone.requires_grad_(True)
-    model.eval()
-    batch = Collator(processor, 3)([(Image.new("RGB", (16, 16)), "ab")])
+def test_meta_support_adaptation_matches_writer_tuning(processor):
+    model = WriterPrompt(tiny().backbone, 3, "tiny", freeze_backbone=False).train()
+    tuned = tiny()
+    tuned.load_state_dict(model.state_dict())
+    collate = Collator(processor, 3)
+    support = torch.utils.data.DataLoader(
+        [(Image.new("RGB", (16, 16), color), text)
+         for color, text in [("black", "a"), ("white", "ab"), ("red", "b")]],
+        batch_size=2, shuffle=True, generator=torch.Generator().manual_seed(42), collate_fn=collate,
+    )
     before = {name: value.clone() for name, value in model.state_dict().items()}
-    adapted = meta_learning.adapt_prompt(model, [batch], Namespace(device="cpu", inner_steps=2,
-                                                                  inner_lr=0.05))
+    args = Namespace(device="cpu", inner_steps=2, inner_lr=0.003)
+    model.prompt.grad = torch.ones_like(model.prompt)
+    adapted = meta_learning.adapt_prompt(model, support, args)
+    support.generator.manual_seed(42)
+    experiment.train(tuned, support, args.device, args.inner_steps, args.inner_lr)
+    torch.testing.assert_close(adapted, tuned.prompt)
     assert not torch.equal(before["prompt"], adapted)
-    assert all(parameter.grad is None for parameter in model.parameters())
+    assert not adapted.requires_grad
+    assert model.training and model.backbone.training
+    torch.testing.assert_close(model.prompt.grad, torch.ones_like(model.prompt))
+    assert all(parameter.grad is None for parameter in model.backbone.parameters())
     for name, value in model.state_dict().items():
         torch.testing.assert_close(value, before[name], rtol=0, atol=0)
 

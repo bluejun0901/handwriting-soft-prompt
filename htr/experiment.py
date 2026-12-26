@@ -24,11 +24,15 @@ def _encoder_inputs(batch, device, cache):
     return None, {"encoder_hidden": cache.encode(batch)}
 
 
-def train(model, loader, device, epochs, lr, *, cache=None):
-    model.train()
+def train(model, loader, device, epochs, lr, *, cache=None, prompt=None):
+    """Tune a prompt in place, using the caller's model mode for a supplied prompt."""
+    encode_without_grad = prompt is not None and cache is None
+    if prompt is None:
+        model.train()
+        prompt = model.prompt
     if cache is not None:
         cache.refresh()
-    optimizer = torch.optim.AdamW([model.prompt], lr=lr, weight_decay=0)
+    optimizer = torch.optim.AdamW([prompt], lr=lr, weight_decay=0)
     losses = []
     for _ in range(epochs):
         total_loss = 0.0
@@ -37,11 +41,15 @@ def train(model, loader, device, epochs, lr, *, cache=None):
             valid_tokens = labels.ne(-100).sum().item()
             optimizer.zero_grad(set_to_none=True)
             pixels, encoder_kwargs = _encoder_inputs(batch, device, cache)
-            loss = model(pixels, labels.to(device), **encoder_kwargs).loss
+            if encode_without_grad:
+                with torch.no_grad():
+                    encoder_kwargs["encoder_hidden"] = model.encode_images(pixels)
+                pixels = None
+            loss = model(pixels, labels.to(device), prompt=prompt, **encoder_kwargs).loss
             if not torch.isfinite(loss):
                 raise RuntimeError("Non-finite loss")
-            loss.backward()
-            if model.prompt.grad is None or not torch.isfinite(model.prompt.grad).all():
+            loss.backward(inputs=(prompt,))
+            if prompt.grad is None or not torch.isfinite(prompt.grad).all():
                 raise RuntimeError("Missing/non-finite prompt gradient")
             optimizer.step()
             total_loss += loss.item() * valid_tokens

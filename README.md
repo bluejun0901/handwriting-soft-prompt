@@ -134,8 +134,9 @@ uv run python scritps/sweep.py --lr 0.0003 0.001 0.003 --prompt-length 8 16 --ep
 
 메타 학습은 저자마다 하나의 태스크를 만드는 First-Order MAML 방식입니다.
 각 에피소드에서 서로 겹치지 않는 support와 query를 뽑습니다.
-support에 대해 SGD를 적용해 해당 저자의 임시 프롬프트를 만든 다음, 그 프롬프트로
-계산한 query loss로 기본적으로 **TrOCR 인코더·디코더 전체와 공유 초기 프롬프트**를
+support에서는 TrOCR를 평가 모드로 두고, 매 epoch에 섞은 미니배치마다 AdamW를 적용해
+저자별 임시 프롬프트를 만듭니다. 이 프롬프트로 계산한 query loss로 기본적으로
+**TrOCR 인코더·디코더 전체와 공유 초기 프롬프트**를
 AdamW로 갱신합니다. `--freeze-backbone`을 지정하면 TrOCR를 고정하고 **공유 초기
 프롬프트만** 갱신합니다. AdamW 업데이트 전에 전체 그래디언트 노름을 1로 제한합니다.
 [First-Order MAML 참고 논문](https://arxiv.org/abs/1803.02999)
@@ -144,7 +145,7 @@ AdamW로 갱신합니다. `--freeze-backbone`을 지정하면 TrOCR를 고정하
 source .venv/bin/activate
 uv run python -m htr.meta_learning train --manifest data/lines.jsonl \
   --output runs/meta-learning --support-size 5 --query-size 5 \
-  --meta-epochs 3 --meta-batch-size 2 --inner-steps 5 --inner-lr 0.05 \
+  --meta-epochs 3 --meta-batch-size 2 --inner-epochs 40 --inner-lr 0.003 \
   --backbone-lr 1e-5 --prompt-lr 0.003
 ```
 
@@ -177,9 +178,11 @@ uv run python -m htr.meta_learning evaluate \
 
 평가는 학습 시 지정한 평가 저자만 대상으로 합니다. 저자마다 같은 백본과 support를
 사용해 메타 학습 초기화와 무작위 초기화에 동일한 학습 순서로 프롬프트 튜닝을 적용합니다.
-튜닝은 스윕과 같은 AdamW 학습 루프를 사용하며, 기본 학습률은 0.003, 학습 횟수는
-40 epoch입니다. `evaluate`의 `--lr`, `--epochs`로 이 값을 바꿀 수 있습니다.
-`--inner-steps`, `--inner-lr`는 메타 학습 중 SGD에 쓰는 `train` 옵션입니다.
+메타 학습과 평가의 프롬프트 튜닝은 스윕과 같은 AdamW 학습 루프를 사용합니다.
+`train`의 `--inner-epochs`(`--inner-steps`도 사용 가능)와 `--inner-lr`의 기본값은
+40 epoch과 0.003입니다. `evaluate`는 학습에 기록된 AdamW 설정을 따르며, 이전 SGD
+체크포인트에서는 40 epoch과 0.003을 사용합니다. `evaluate`의 `--epochs`와 `--lr`로
+이 값을 바꿀 수 있습니다.
 
 같은 query에서 `initial_prompt`(튜닝 전 메타 초기화), `adapted_prompt`(튜닝 후 메타
 초기화), `random_adapted_prompt`(튜닝 후 무작위 초기화)의 CER·WER를 비교합니다.

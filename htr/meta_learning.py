@@ -23,7 +23,8 @@ from .model import DEFAULT_MODEL_ID, WriterPrompt
 
 CONDITIONS = ("initial_prompt", "adapted_prompt", "random_adapted_prompt")
 TRAINING_LOG = "training_log.json"
-TRAIN_DEFAULTS = {"manifest": "data/lines.jsonl", "shots": 5, "inner_steps": 5, "inner_lr": 0.05,
+TRAIN_DEFAULTS = {"manifest": "data/lines.jsonl", "shots": 5,
+                  "inner_steps": DEFAULT_PROMPT_EPOCHS, "inner_lr": DEFAULT_PROMPT_LR,
                   "batch_size": 2, "max_length": 128, "seed": 42}
 
 
@@ -56,23 +57,14 @@ def weighted_batches(loader):
 
 @torch.enable_grad()
 def adapt_prompt(model, support_loader, args):
-    """Take SGD steps on the writer's support tokens using a private prompt copy."""
-    with torch.no_grad():
-        support = [(model.encode_images(pixels.to(args.device)), labels.to(args.device), weight)
-                   for pixels, labels, weight in weighted_batches(support_loader)]
+    """Tune a private prompt with the backbone in evaluation mode, as at meta-test."""
     prompt = model.prompt.detach().clone().requires_grad_()
-    for _ in range(args.inner_steps):
-        gradient = torch.zeros_like(prompt)
-        for hidden, labels, weight in support:
-            loss = model(None, labels, encoder_hidden=hidden, prompt=prompt).loss
-            if not torch.isfinite(loss):
-                raise RuntimeError("Non-finite support loss")
-            (batch_gradient,) = torch.autograd.grad(loss, prompt)
-            gradient.add_(batch_gradient, alpha=weight)
-        if not torch.isfinite(gradient).all():
-            raise RuntimeError("Non-finite support gradient")
-        with torch.no_grad():
-            prompt.sub_(gradient, alpha=args.inner_lr)
+    was_training = model.training
+    model.eval()
+    try:
+        tune_prompt(model, support_loader, args.device, args.inner_steps, args.inner_lr, prompt=prompt)
+    finally:
+        model.train(was_training)
     return prompt.detach()
 
 
@@ -106,6 +98,7 @@ def meta_train(model, writers, training_ids, collate, args):
             for writer in batch:
                 episode = rng.sample(writers[writer], args.shots + args.query_size)
                 support = DataLoader(Lines(episode[:args.shots]), batch_size=args.batch_size,
+                                     shuffle=True, generator=torch.Generator().manual_seed(args.seed),
                                      collate_fn=collate)
                 query = DataLoader(Lines(episode[args.shots:]), batch_size=args.batch_size,
                                    collate_fn=collate)
@@ -184,9 +177,11 @@ def parse_args(argv=None):
 
     commands = parser.add_subparsers(dest="command", required=True)
     train = commands.add_parser("train", parents=[common], help="Train on a writer-level split")
-    train.add_argument("--inner-steps", type=int, default=argparse.SUPPRESS,
-                       help="Prompt SGD steps per support set")
-    train.add_argument("--inner-lr", type=float, default=argparse.SUPPRESS)
+    train.add_argument("--inner-epochs", "--inner-steps", dest="inner_steps", type=int, default=argparse.SUPPRESS,
+                       help="AdamW epochs per support set")
+    train.add_argument("--inner-lr", type=float, default=argparse.SUPPRESS,
+                       help="AdamW prompt learning rate")
+    train.set_defaults(adaptation_optimizer="adamw")
     train.add_argument("--model-id", default=DEFAULT_MODEL_ID)
     train.add_argument("--prompt-length", type=int, default=16)
     train.add_argument("--meta-epochs", type=int, default=3)
@@ -201,8 +196,10 @@ def parse_args(argv=None):
 
     score = commands.add_parser("evaluate", parents=[common], help="Evaluate on checkpoint's held-out writers")
     score.add_argument("--checkpoint", required=True)
-    score.add_argument("--epochs", type=int, default=DEFAULT_PROMPT_EPOCHS, help="AdamW epochs per writer")
-    score.add_argument("--lr", type=float, default=DEFAULT_PROMPT_LR, help="AdamW prompt learning rate")
+    score.add_argument("--epochs", type=int, default=argparse.SUPPRESS,
+                       help="AdamW epochs per writer (defaults to training settings)")
+    score.add_argument("--lr", type=float, default=argparse.SUPPRESS,
+                       help="AdamW prompt learning rate (defaults to training settings)")
     score.set_defaults(adaptation_optimizer="adamw")
     score.add_argument("--eval-batch-size", type=int, default=DEFAULT_EVAL_BATCH_SIZE)
     score.add_argument("--beams", type=int, default=1)
@@ -233,7 +230,11 @@ def run(args):
     training = args.command == "train"
     if not training:
         weights, log = load_checkpoint(Path(args.checkpoint))
-        args = argparse.Namespace(**{"freeze_backbone": False, **log["config"], **vars(args)})
+        config = log["config"]
+        adaptation = {"epochs": DEFAULT_PROMPT_EPOCHS, "lr": DEFAULT_PROMPT_LR}
+        if config.get("adaptation_optimizer") == "adamw":
+            adaptation.update(epochs=config["inner_steps"], lr=config["inner_lr"])
+        args = argparse.Namespace(**{"freeze_backbone": False, **config, **adaptation, **vars(args)})
     validate_settings(args)
     set_seed(args.seed)
     writers = read_writers(args.manifest)
