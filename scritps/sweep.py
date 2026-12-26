@@ -16,10 +16,10 @@ from tempfile import TemporaryDirectory
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_GRID = {
     "support_size": (5,),
-    "lr": (0.003, 0.005, 0.01),
+    "lr": (0.0003, 0.001, 0.003),
     "batch_size": (2,),
-    "prompt_length": (16,),
-    "epochs": (20, 40, 60, 80, 100),
+    "prompt_length": (8, 16),
+    "epochs": (5, 20, 40),
 }
 CONDITIONS = ("base", "untrained_prompt", "optimized_prompt")
 METRICS = ("corpus_cer", "corpus_wer", "mean_writer_cer", "mean_writer_wer")

@@ -2,9 +2,11 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import jiwer
 import torch
+from filelock import FileLock
 from torch.utils.data import DataLoader
 from transformers import TrOCRProcessor, ViTModel, VisionEncoderDecoderModel, set_seed
 
@@ -16,6 +18,11 @@ from .model import DEFAULT_MODEL_ID, WriterPrompt
 DEFAULT_EVAL_BATCH_SIZE = 8
 DEFAULT_PROMPT_EPOCHS = 40
 DEFAULT_PROMPT_LR = 0.003
+PROMPT_ARTIFACTS = ("initial_prompt.pt", "prompt.pt")
+
+
+def writer_artifact_lock(output):
+    return FileLock(output / ".writer-results.lock")
 
 
 def _encoder_inputs(batch, device, cache):
@@ -153,23 +160,30 @@ def run_writer(args, support, query, processor, backbone, *, cache=None, shared_
     output.mkdir(parents=True, exist_ok=True)
     results = {"config": vars(args), "support": support, "test": query}
 
-    results["base"] = shared_score(False)
+    with TemporaryDirectory(prefix=".writer-", dir=output) as directory:
+        staging = Path(directory)
+        results["base"] = shared_score(False)
+        results["untrained_prompt"] = shared_score(True)
+        model.save_prompt(staging / "initial_prompt.pt", args.writer_id)
 
-    results["untrained_prompt"] = shared_score(True)
-    model.save_prompt(output / "initial_prompt.pt", args.writer_id)
+        if args.load_prompt:
+            model.load_prompt(args.load_prompt, args.writer_id)
+        else:
+            results["losses"] = train(model, train_loader, args.device, args.epochs, args.lr, cache=cache)
+        model.save_prompt(staging / "prompt.pt", args.writer_id)
+        results["optimized_prompt"] = score(True)
+        if cache is not None:
+            cache.outputs.clear()
 
-    if args.load_prompt:
-        model.load_prompt(args.load_prompt, args.writer_id)
-    else:
-        results["losses"] = train(model, train_loader, args.device, args.epochs, args.lr, cache=cache)
-    model.save_prompt(output / "prompt.pt", args.writer_id)
-    results["optimized_prompt"] = score(True)
-    if cache is not None:
-        cache.outputs.clear()
-
-    temporary = output / "results.json.tmp"
-    temporary.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(output / "results.json")
+        staged_results = staging / "results.json"
+        staged_results.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+        result_path = output / staged_results.name
+        with writer_artifact_lock(output):
+            # Publish the completion record last so an interrupted replacement is retried.
+            result_path.unlink(missing_ok=True)
+            for name in PROMPT_ARTIFACTS:
+                (staging / name).replace(output / name)
+            staged_results.replace(result_path)
     return results
 
 

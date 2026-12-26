@@ -16,7 +16,7 @@ from transformers import (
 )
 
 from htr import experiment, meta_learning
-from htr.all_writers import balance_shards
+from htr.all_writers import balance_shards, read_completed
 from htr.data import Collator, read_split
 from htr.encoder_cache import EncoderCache
 from htr.experiment import run_writer
@@ -194,6 +194,63 @@ def test_writer_run_reuses_encoder_outputs(tmp_path, processor, monkeypatch):
     run_writer(args, rows[:2], rows[2:], processor, backbone, cache=cache)
     assert batches == [1] + [2] + [1] * 7
     assert len(fingerprints) == 1
+
+
+@pytest.mark.parametrize("failure_stage", ["evaluation", "publication"])
+def test_failed_rerun_does_not_leave_mixed_completed_results(tmp_path, processor, monkeypatch,
+                                                            failure_stage):
+    rows = []
+    for index, color in enumerate(("black", "red")):
+        image = tmp_path / f"{index}.png"
+        Image.new("RGB", (16, 16), color).save(image)
+        rows.append({"image": str(image), "text": "a"})
+    support, query = rows[:1], rows[1:]
+    output = tmp_path / "writer"
+    args = Namespace(output=str(output), writer_id="test", model_id="tiny", device="cpu",
+                     batch_size=1, eval_batch_size=1, use_cache=False, max_length=3,
+                     beams=1, prompt_length=3, load_prompt=None, epochs=1, lr=0.01)
+    backbone = tiny().backbone
+    first = run_writer(args, support, query, processor, backbone)
+    artifacts = [output / name for name in ("results.json", "initial_prompt.pt", "prompt.pt")]
+    original_files = [path.read_bytes() for path in artifacts]
+
+    with monkeypatch.context() as patches:
+        if failure_stage == "evaluation":
+            evaluate = experiment.evaluate
+            call_count = 0
+
+            def fail_last_evaluation(*args, **kwargs):
+                nonlocal call_count
+                call_count += 1
+                if call_count == 3:
+                    raise RuntimeError("interrupted evaluation")
+                return evaluate(*args, **kwargs)
+
+            patches.setattr(experiment, "evaluate", fail_last_evaluation)
+        else:
+            replace = type(output).replace
+
+            def fail_second_checkpoint(path, target):
+                if target == output / "prompt.pt":
+                    raise OSError("interrupted publication")
+                return replace(path, target)
+
+            patches.setattr(type(output), "replace", fail_second_checkpoint)
+
+        torch.manual_seed(812)
+        with pytest.raises((RuntimeError, OSError), match=f"interrupted {failure_stage}"):
+            run_writer(args, support, query, processor, backbone)
+
+    if failure_stage == "evaluation":
+        assert [path.read_bytes() for path in artifacts] == original_files
+        assert read_completed(args, support, query) == first
+    else:
+        assert not artifacts[0].exists()
+        assert read_completed(args, support, query) is None
+
+    recovered = run_writer(args, support, query, processor, backbone)
+    assert read_completed(args, support, query) == recovered
+    assert all(path.is_file() for path in artifacts)
 
 
 def test_shared_sweep_evaluations_follow_query_and_prompt_length(tmp_path, processor, monkeypatch):

@@ -14,7 +14,10 @@ from transformers import set_seed
 
 from .data import read_manifest, split_rows
 from .encoder_cache import EncoderCache
-from .experiment import add_experiment_arguments, load_backbone, run_writer, validate_settings
+from .experiment import (
+    PROMPT_ARTIFACTS, add_experiment_arguments, load_backbone, run_writer, validate_settings,
+    writer_artifact_lock,
+)
 
 CONDITIONS = ("base", "untrained_prompt", "optimized_prompt")
 
@@ -71,19 +74,22 @@ def balance_shards(jobs, shard_count):
 def read_completed(config, support, query):
     output = Path(config.output)
     path = output / "results.json"
-    if not path.is_file():
+    if not output.is_dir():
         return None
-    result = json.loads(path.read_text(encoding="utf-8"))
-    saved_config = result["config"].copy()
-    used_form_mapping = saved_config.pop("forms", None) is not None
-    saved_support, saved_query = result["support"], result["test"]
-    if used_form_mapping:
-        saved_support = without_inferred_form_ids(saved_support, support)
-        saved_query = without_inferred_form_ids(saved_query, query)
-    if saved_config != vars(config) or saved_support != support or saved_query != query:
-        raise ValueError(f"Existing settings or input data differ in {path}")
-    if not all((output / name).is_file() for name in ("initial_prompt.pt", "prompt.pt")):
-        raise ValueError(f"Missing prompt checkpoint in {output}")
+    with writer_artifact_lock(output):
+        if not path.is_file():
+            return None
+        result = json.loads(path.read_text(encoding="utf-8"))
+        saved_config = result["config"].copy()
+        used_form_mapping = saved_config.pop("forms", None) is not None
+        saved_support, saved_query = result["support"], result["test"]
+        if used_form_mapping:
+            saved_support = without_inferred_form_ids(saved_support, support)
+            saved_query = without_inferred_form_ids(saved_query, query)
+        if saved_config != vars(config) or saved_support != support or saved_query != query:
+            raise ValueError(f"Existing settings or input data differ in {path}")
+        if not all((output / name).is_file() for name in PROMPT_ARTIFACTS):
+            raise ValueError(f"Missing prompt checkpoint in {output}")
     return result
 
 
